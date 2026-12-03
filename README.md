@@ -41,3 +41,7 @@ Exact individual test-case totals require source workflows to publish JUnit, TRX
 ## Safety
 
 This repository only reads GitHub Actions data. It does not change monitored application repositories or merge pull requests.
+
+## PBMS validation work
+
+The comprehensive PBMS test suite and the fixes found during full-stack validation are tracked in [REFUGEE_PBMS PR #1](https://github.com/REFUGEE-SYSTEM/REFUGEE_PBMS/pull/1). The central report collects its workflow runs alongside the other six repositories.
