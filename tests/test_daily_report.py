@@ -45,6 +45,9 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(result["cancelled"], 1)
         self.assertEqual(result["primary_branch_runs"], 1)
         self.assertEqual(result["validation_branch_runs"], 2)
+        self.assertEqual(result["primary_branch_success"], 1)
+        self.assertEqual(result["primary_branch_failure"], 0)
+        self.assertEqual(result["validation_branch_failure"], 1)
         self.assertEqual(result["success_rate"], 50.0)
 
     def test_failure_classification_distinguishes_common_causes(self):
