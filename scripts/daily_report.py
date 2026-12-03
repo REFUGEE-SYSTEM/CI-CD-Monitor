@@ -241,6 +241,10 @@ def summary(report):
         "total": total,
         "success": c["success"],
         "failure": failures,
+        "failed": c["failure"],
+        "timed_out": c["timed_out"],
+        "startup_failure": c["startup_failure"],
+        "action_required": c["action_required"],
         "cancelled": c["cancelled"],
         "in_progress": c["in_progress"],
         "queued": c["queued"],
@@ -305,7 +309,11 @@ def build_docx(report, path):
     values = [
         ("Total workflow runs", s["total"]),
         ("Successful", s["success"]),
-        ("Failed / timed out / startup failure", s["failure"]),
+        ("Failed", s["failed"]),
+        ("Timed out", s["timed_out"]),
+        ("Workflow startup failures", s["startup_failure"]),
+        ("Action required", s["action_required"]),
+        ("Failed / timeout / startup total", s["failure"]),
         ("Cancelled (not counted as test failures)", s["cancelled"]),
         ("In progress", s["in_progress"]),
         ("Queued", s["queued"]),
@@ -415,7 +423,11 @@ def build_pdf(report, path):
         ["Measure", "Value"],
         ["Total workflow runs", str(s["total"])],
         ["Successful", str(s["success"])],
-        ["Failed / timed out / startup failure", str(s["failure"])],
+        ["Failed", str(s["failed"])],
+        ["Timed out", str(s["timed_out"])],
+        ["Workflow startup failures", str(s["startup_failure"])],
+        ["Action required", str(s["action_required"])],
+        ["Failed / timeout / startup total", str(s["failure"])],
         ["Cancelled (separate from failures)", str(s["cancelled"])],
         ["In progress", str(s["in_progress"])],
         ["Queued", str(s["queued"])],
@@ -580,7 +592,8 @@ def main():
     s = summary(report)
     print(
         f"EMAIL_SENT recipient={TO} repos={len(report['repos'])} runs={s['total']} "
-        f"success={s['success']} failures={s['failure']} cancelled={s['cancelled']}"
+        f"success={s['success']} failures={s['failed']} timeouts={s['timed_out']} "
+        f"startup_failures={s['startup_failure']} cancelled={s['cancelled']}"
     )
     for repo in report["repos"]:
         c = repo_counts(repo)
