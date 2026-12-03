@@ -154,7 +154,7 @@ class DailyReportTests(unittest.TestCase):
         self.assertIn("CURRENT HEALTH", body)
         self.assertIn("Repositories: 1 | Passed: 1", body)
         self.assertIn("\n", body)
-        self.assertIn("Historical activity", body)
+        self.assertIn("HISTORICAL ACTIVITY", body)
         self.assertIn("1 historical failures were followed", body)
         self.assertIn("0 remain unresolved", body)
 
