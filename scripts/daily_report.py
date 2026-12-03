@@ -156,6 +156,18 @@ def classify_failure(run):
 
 def cancellation_reason(run):
     jobs = run.get("jobs", [])
+    failed_jobs = [
+        clean(job.get("name"), 100)
+        for job in jobs
+        if job.get("conclusion") in ("failure", "timed_out", "action_required")
+    ]
+    if failed_jobs:
+        names = ", ".join(dict.fromkeys(failed_jobs[:3]))
+        return (
+            f"Run marked cancelled but contains failed job(s): {names}. "
+            "The run-level cancellation does not erase these job failures; "
+            "GitHub does not expose the cancellation initiator."
+        )
     started_jobs = [job for job in jobs if job.get("started_at")]
     cancelled_steps = [
         step.get("name")
@@ -336,6 +348,12 @@ def summary(report):
         "startup_failure": c["startup_failure"],
         "action_required": c["action_required"],
         "cancelled": c["cancelled"],
+        "cancelled_with_failed_jobs": sum(
+            1 for repo in report["repos"] for run in repo["runs"]
+            if run.get("result") == "cancelled"
+            and any(job.get("conclusion") in ("failure", "timed_out", "action_required")
+                    for job in run.get("jobs", []))
+        ),
         "in_progress": c["in_progress"],
         "queued": c["queued"],
         "skipped": c["skipped"],
@@ -384,7 +402,9 @@ def cancellation_groups(report):
         for run in repo["runs"]:
             if run["result"] == "cancelled":
                 reason = run["cancellation_reason"] or "Cancellation reason unavailable"
-                if "before a job started" in reason:
+                if "failed job(s)" in reason:
+                    label = "Cancelled with failed job"
+                elif "before any job started" in reason:
                     label = "Cancelled before job start"
                 elif "Interrupted during step" in reason:
                     label = "Cancelled during a step"
@@ -439,6 +459,7 @@ def build_docx(report, path):
         ("Successful executions", s["success"]),
         ("Failed / timed-out / startup-failed executions (raw)", s["failure"]),
         ("Cancelled executions (separate from failures)", s["cancelled"]),
+        ("Cancelled runs containing failed jobs", s["cancelled_with_failed_jobs"]),
         ("In progress", s["in_progress"]),
         ("Queued", s["queued"]),
         ("Skipped", s["skipped"]),
@@ -611,6 +632,7 @@ def build_pdf(report, path):
         ["Successful executions", str(s["success"])],
         ["Failed / timed-out / startup-failed executions (raw)", str(s["failure"])],
         ["Cancelled executions (separate from failures)", str(s["cancelled"])],
+        ["Cancelled runs containing failed jobs", str(s["cancelled_with_failed_jobs"])],
         ["In progress", str(s["in_progress"])],
         ["Queued", str(s["queued"])],
         ["Skipped", str(s["skipped"])],
@@ -791,7 +813,8 @@ def email_body(report):
         f"Collection errors: {s['latest_repo_collection_error']}\n\n"
         f"HISTORICAL ACTIVITY — last {report['hours']} hours\n"
         f"Workflow executions: {s['total']} | Success: {s['success']} | "
-        f"Failed/timeouts: {s['failure']} | Cancelled: {s['cancelled']} | "
+        f"Failed/timeouts: {s['failure']} | Cancelled: {s['cancelled']} "
+        f"(including {s['cancelled_with_failed_jobs']} with failed jobs) | "
         f"In progress: {s['in_progress']} | Queued: {s['queued']} | Skipped: {s['skipped']}\n"
         f"Failure disposition: {s['resolved_failures']} historical failures were followed by a later "
         f"success on the same branch/workflow; {s['unresolved_failures']} remain unresolved.\n"

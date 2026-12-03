@@ -63,6 +63,21 @@ class DailyReportTests(unittest.TestCase):
                 item = run("failure", errors=[("job", "failure", [message])])
                 self.assertEqual(daily_report.classify_failure(item), expected)
 
+    def test_cancelled_run_with_failed_job_is_reported_separately(self):
+        cancelled = run("cancelled")
+        cancelled["jobs"] = [{
+            "name": "Python extension tests",
+            "conclusion": "failure",
+            "started_at": datetime(2026, 12, 3, 8, tzinfo=timezone.utc),
+            "steps": [],
+        }]
+        cancelled["cancellation_reason"] = daily_report.cancellation_reason(cancelled)
+        report = {"repos": [{"name": "REFUGEE-SYSTEM/Registry", "runs": [cancelled]}]}
+        self.assertIn("failed job(s)", cancelled["cancellation_reason"])
+        self.assertEqual(daily_report.summary(report)["cancelled_with_failed_jobs"], 1)
+        groups = daily_report.cancellation_groups(report)
+        self.assertEqual(groups[("primary", "Cancelled with failed job")], 1)
+
     def test_cancelled_runs_are_separately_grouped(self):
         report = {
             "repos": [
