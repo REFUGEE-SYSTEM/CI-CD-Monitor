@@ -1,0 +1,62 @@
+name: Daily Cross-Repository CI Report
+
+on:
+  schedule:
+    # 11:00 AM Asia/Kolkata (UTC+05:30)
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-cross-repository-report
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ secrets.REPORT_GITHUB_TOKEN }}
+      GMAIL_USERNAME: ${{ secrets.GMAIL_USERNAME || 'kumarangad91289@gmail.com' }}
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      REPORT_TO: kumarangad91289@gmail.com
+      REPORT_TIMEZONE: Asia/Kolkata
+      REPORT_HOURS: "24"
+      REPOSITORIES: >-
+        REFUGEE-SYSTEM/Refugee-Dashboard,
+        REFUGEE-SYSTEM/Staff-Portal-Hub,
+        REFUGEE-SYSTEM/Superset-Dashboard,
+        REFUGEE-SYSTEM/Refugee-Registry,
+        REFUGEE-SYSTEM/Refugee-SPAR,
+        REFUGEE-SYSTEM/Refugee-G2P-Bridge
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install report dependencies
+        run: python -m pip install --upgrade pip requests reportlab python-docx
+
+      - name: Validate credentials
+        shell: bash
+        run: |
+          test -n "$GH_TOKEN" || { echo "::error::REPORT_GITHUB_TOKEN is unavailable to this repository"; exit 1; }
+          test -n "$GMAIL_APP_PASSWORD" || { echo "::error::GMAIL_APP_PASSWORD is unavailable to this repository"; exit 1; }
+          test -n "$GMAIL_USERNAME" || { echo "::error::GMAIL_USERNAME is unavailable and no default sender was set"; exit 1; }
+
+      - name: Collect six repositories and generate PDF + DOCX
+        run: python scripts/daily_report.py
+
+      - name: Upload reports as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-repository-ci-report-${{ github.run_id }}
+          path: output/*
+          if-no-files-found: error
+          retention-days: 30
