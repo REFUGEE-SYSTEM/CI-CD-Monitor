@@ -137,7 +137,7 @@ def failed_log(repo, job_id):
 
 def classify_failure(run):
     text = " ".join(
-        [run.get("name", "")]
+        [run.get("name", ""), run.get("result", "")]
         + [step.get("name", "") for job in run.get("jobs", []) for step in job.get("steps", [])]
         + [line for _, _, lines in run.get("errors", []) for line in lines]
     )
