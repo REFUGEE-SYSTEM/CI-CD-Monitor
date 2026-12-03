@@ -232,6 +232,7 @@ def collect():
             section["error"] = clean(exc)
         section["runs"].sort(key=lambda run: run["created"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
         report["repos"].append(section)
+    annotate_failure_resolution(report)
     return report
 
 def counts(report):
@@ -239,6 +240,52 @@ def counts(report):
 
 def repo_counts(repo):
     return Counter(run["result"] for run in repo["runs"])
+
+def latest_runs_by_repo(report):
+    """Return the latest workflow execution per repository in this reporting window."""
+    latest = []
+    for repo in report["repos"]:
+        runs = [run for run in repo["runs"] if run.get("created")]
+        latest.append((repo, max(runs, key=lambda run: run["created"]) if runs else None))
+    return latest
+
+def is_failure_result(result):
+    return result in ("failure", "timed_out", "startup_failure", "action_required")
+
+def annotate_failure_resolution(report):
+    """A failure is resolved only if a later successful run exists on the same branch/workflow."""
+    for repo in report["repos"]:
+        for run in repo["runs"]:
+            if not is_failure_result(run.get("result")):
+                continue
+            later_success = next((
+                candidate for candidate in repo["runs"]
+                if candidate.get("result") == "success"
+                and candidate.get("name") == run.get("name")
+                and candidate.get("branch") == run.get("branch")
+                and candidate.get("created") and run.get("created")
+                and candidate["created"] > run["created"]
+            ), None)
+            run["resolution_status"] = "resolved" if later_success else "unresolved"
+            run["resolved_by_url"] = later_success.get("url") if later_success else None
+            run["resolved_by_id"] = later_success.get("id") if later_success else None
+
+def commit_validation_metrics(report):
+    """Collapse push/PR executions for the same repo, workflow and commit."""
+    groups = defaultdict(list)
+    for repo in report["repos"]:
+        for run in repo["runs"]:
+            if run.get("sha"):
+                groups[(repo["name"], run.get("name"), run["sha"])].append(run)
+    return len(groups), sum(max(0, len(items) - 1) for items in groups.values())
+
+def failure_disposition(report):
+    result = Counter()
+    for repo in report["repos"]:
+        for run in repo["runs"]:
+            if is_failure_result(run.get("result")):
+                result[run.get("resolution_status", "unresolved")] += 1
+    return result
 
 def summary(report):
     c = counts(report)
@@ -256,6 +303,10 @@ def summary(report):
         )
         for kind in ("primary", "validation", "other")
     }
+    latest_runs = [run for _, run in latest_runs_by_repo(report) if run]
+    latest_counts = Counter(run["result"] for run in latest_runs)
+    unique_commits, duplicate_event_runs = commit_validation_metrics(report)
+    dispositions = failure_disposition(report)
     return {
         "total": total,
         "success": c["success"],
@@ -282,6 +333,14 @@ def summary(report):
         "other_branch_failure": sum(branch_results["other"][x] for x in ("failure", "timed_out", "startup_failure", "action_required")),
         "other_branch_cancelled": branch_results["other"]["cancelled"],
         "success_rate": round(100 * c["success"] / completed, 1) if completed else 0.0,
+        "unique_commit_validations": unique_commits,
+        "duplicate_event_runs": duplicate_event_runs,
+        "resolved_failures": dispositions["resolved"],
+        "unresolved_failures": dispositions["unresolved"],
+        "latest_repo_success": latest_counts["success"],
+        "latest_repo_failure": sum(latest_counts[x] for x in ("failure", "timed_out", "startup_failure", "action_required")),
+        "latest_repo_cancelled": latest_counts["cancelled"],
+        "latest_repo_active": latest_counts["in_progress"] + latest_counts["queued"],
         "test_steps": test_steps,
     }
 
@@ -354,13 +413,33 @@ def build_docx(report, path):
         ("Skipped", s["skipped"]),
         ("Other / neutral / unclassified", s["other"]),
         ("Success rate of completed non-cancelled runs", f"{s['success_rate']}%"),
+        ("Unique repo/workflow/commit validations", s["unique_commit_validations"]),
+        ("Additional same-commit event executions", s["duplicate_event_runs"]),
+        ("Historical failures later followed by branch success", s["resolved_failures"]),
+        ("Historical failures without later branch success", s["unresolved_failures"]),
+        ("Latest repository runs — passed", s["latest_repo_success"]),
+        ("Latest repository runs — failed", s["latest_repo_failure"]),
+        ("Latest repository runs — cancelled", s["latest_repo_cancelled"]),
+        ("Latest repository runs — active", s["latest_repo_active"]),
     ]
     for label, value in values:
         cells = table.add_row().cells
         cells[0].text = str(label)
         cells[1].text = str(value)
 
-    d.add_heading("2. Branch health breakdown", 1)
+    d.add_heading("2. Latest repository health (one latest run per repository)", 1)
+    latest_table = d.add_table(rows=1, cols=4)
+    latest_table.style = "Light Shading Accent 1"
+    for cell, label in zip(latest_table.rows[0].cells, ("Repository", "Latest result", "Branch / event", "Created")):
+        cell.text = label
+    for repo, run in latest_runs_by_repo(report):
+        cells = latest_table.add_row().cells
+        cells[0].text = repo["name"]
+        cells[1].text = run["result"] if run else ("collection error" if repo["error"] else "no runs")
+        cells[2].text = f"{run['branch']} / {run['event']}" if run else "—"
+        cells[3].text = when(run["created"]) if run else "—"
+
+    d.add_heading("3. Historical branch activity breakdown", 1)
     branch_table = d.add_table(rows=1, cols=5)
     branch_table.style = "Light Shading Accent 1"
     for cell, label in zip(branch_table.rows[0].cells, ("Branch class", "Runs", "Passed", "Failed", "Cancelled")):
@@ -377,7 +456,7 @@ def build_docx(report, path):
         cells[3].text = str(s[f"{prefix}_failure"])
         cells[4].text = str(s[f"{prefix}_cancelled"])
 
-    d.add_heading("3. Repository health", 1)
+    d.add_heading("4. Historical repository run totals", 1)
     table = d.add_table(rows=1, cols=7)
     table.style = "Light Shading Accent 1"
     for cell, label in zip(table.rows[0].cells, ("Repository", "Runs", "CI/test", "Passed", "Failed", "Cancelled", "Latest result")):
@@ -394,7 +473,7 @@ def build_docx(report, path):
         cells[5].text = str(c["cancelled"])
         cells[6].text = str(latest)
 
-    d.add_heading("4. Failure analysis", 1)
+    d.add_heading("5. Historical failure analysis", 1)
     groups = failure_groups(report)
     if not groups:
         d.add_paragraph("No failed workflow runs were recorded in this reporting window.")
@@ -407,7 +486,7 @@ def build_docx(report, path):
             cells = table.add_row().cells
             cells[0].text, cells[1].text, cells[2].text, cells[3].text = repo, branch_kind, category.replace("_", " "), str(count)
 
-    d.add_heading("5. Cancellation analysis", 1)
+    d.add_heading("6. Cancellation analysis (separate from failures)", 1)
     cancelled = cancellation_groups(report)
     if not cancelled:
         d.add_paragraph("No cancelled runs were recorded.")
@@ -416,14 +495,14 @@ def build_docx(report, path):
         for (branch_kind, reason), count in cancelled.items():
             d.add_paragraph(f"{branch_kind} branch — {reason}: {count}", style="List Bullet")
 
-    d.add_heading("6. Test and quality-step signals", 1)
+    d.add_heading("7. Test and quality-step signals", 1)
     if s["test_steps"]:
         for result, count in sorted(s["test_steps"].items()):
             d.add_paragraph(f"{result}: {count} workflow steps", style="List Bullet")
     else:
         d.add_paragraph("No steps matching the test/quality naming rules were found.")
 
-    d.add_heading("7. Run details and diagnostics", 1)
+    d.add_heading("8. Run details and diagnostics", 1)
     for repo in report["repos"]:
         d.add_heading(repo["name"], 2)
         if repo["error"]:
@@ -444,6 +523,9 @@ def build_docx(report, path):
                     d.add_paragraph(f"{job} — {step}: {result}", style="List Bullet")
             if run["failure_category"]:
                 d.add_paragraph("Classified failure: " + run["failure_category"].replace("_", " "))
+                d.add_paragraph("Disposition: " + run.get("resolution_status", "unresolved"))
+                if run.get("resolved_by_url"):
+                    d.add_paragraph("Later successful run: " + run["resolved_by_url"])
             if run["cancellation_reason"]:
                 d.add_paragraph(run["cancellation_reason"])
             for job, result, lines in run["errors"]:
@@ -489,6 +571,14 @@ def build_pdf(report, path):
         ["Skipped", str(s["skipped"])],
         ["Other / neutral / unclassified", str(s["other"])],
         ["Success rate of completed non-cancelled runs", f"{s['success_rate']}%"],
+        ["Unique repo/workflow/commit validations", str(s["unique_commit_validations"])],
+        ["Additional same-commit event executions", str(s["duplicate_event_runs"])],
+        ["Historical failures later followed by branch success", str(s["resolved_failures"])],
+        ["Historical failures without later branch success", str(s["unresolved_failures"])],
+        ["Latest repository runs — passed", str(s["latest_repo_success"])],
+        ["Latest repository runs — failed", str(s["latest_repo_failure"])],
+        ["Latest repository runs — cancelled", str(s["latest_repo_cancelled"])],
+        ["Latest repository runs — active", str(s["latest_repo_active"])],
     ]
     table = Table(rows, colWidths=[115 * mm, 35 * mm], repeatRows=1)
     table.setStyle(TableStyle([
@@ -498,7 +588,23 @@ def build_pdf(report, path):
         ("PADDING", (0, 0), (-1, -1), 5),
         ("FONTSIZE", (0, 0), (-1, -1), 8),
     ]))
-    story += [table, Spacer(1, 4 * mm), Paragraph("2. Branch health breakdown", styles["Heading1"])]
+    story += [table, Spacer(1, 4 * mm), Paragraph("2. Latest repository health (one latest run per repository)", styles["Heading1"])]
+    latest_rows = [["Repository", "Latest result", "Branch / event", "Created"]]
+    for repo, run in latest_runs_by_repo(report):
+        latest_rows.append([
+            repo["name"].replace("REFUGEE-SYSTEM/", ""),
+            run["result"] if run else ("collection error" if repo["error"] else "no runs"),
+            f"{run['branch']} / {run['event']}" if run else "—",
+            when(run["created"]) if run else "—",
+        ])
+    latest_table = Table(latest_rows, colWidths=[48 * mm, 30 * mm, 60 * mm, 35 * mm], repeatRows=1)
+    latest_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E2EC")),
+        ("GRID", (0, 0), (-1, -1), .3, colors.grey),
+        ("FONTSIZE", (0, 0), (-1, -1), 7),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story += [latest_table, Spacer(1, 6), Paragraph("3. Historical branch activity breakdown", styles["Heading1"])]
     branch_rows = [["Branch class", "Runs", "Passed", "Failed", "Cancelled"]]
     for label, prefix, count_key in (
         ("Primary (develop/main)", "primary_branch", "primary_branch_runs"),
@@ -519,7 +625,7 @@ def build_pdf(report, path):
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
     story += [branch_table, Spacer(1, 8)]
-    story.append(Paragraph("3. Repository health", styles["Heading1"]))
+    story.append(Paragraph("4. Historical repository run totals", styles["Heading1"]))
 
     rows = [["Repository", "Runs", "CI/test", "Pass", "Fail", "Cancel", "Latest"]]
     for repo in report["repos"]:
@@ -540,7 +646,7 @@ def build_pdf(report, path):
         ("FONTSIZE", (0, 0), (-1, -1), 7),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
     ]))
-    story += [table, Spacer(1, 4 * mm), Paragraph("4. Failure analysis", styles["Heading1"])]
+    story += [table, Spacer(1, 4 * mm), Paragraph("5. Historical failure analysis", styles["Heading1"])]
 
     groups = failure_groups(report)
     if groups:
@@ -557,7 +663,7 @@ def build_pdf(report, path):
     else:
         story.append(Paragraph("No failed workflow runs were recorded.", styles["BodyText"]))
 
-    story += [Spacer(1, 3 * mm), Paragraph("5. Cancellation analysis", styles["Heading1"])]
+    story += [Spacer(1, 3 * mm), Paragraph("6. Cancellation analysis (separate from failures)", styles["Heading1"])]
     cancelled = cancellation_groups(report)
     if cancelled:
         for (branch_kind, reason), count in cancelled.items():
@@ -602,6 +708,15 @@ def build_pdf(report, path):
                     "Failure category: " + html.escape(run["failure_category"].replace("_", " ")),
                     styles["SmallReport"],
                 ))
+                block.append(Paragraph(
+                    "Disposition: " + html.escape(run.get("resolution_status", "unresolved")),
+                    styles["SmallReport"],
+                ))
+                if run.get("resolved_by_url"):
+                    block.append(Paragraph(
+                        f'<link href="{html.escape(run["resolved_by_url"], quote=True)}" color="blue">Later successful run</link>',
+                        styles["TinyReport"],
+                    ))
             if run["cancellation_reason"]:
                 block.append(Paragraph(html.escape(run["cancellation_reason"]), styles["SmallReport"]))
             for job, step, result in run["tests"]:
@@ -626,18 +741,22 @@ def send(pdf, docx, report):
     s = summary(report)
     msg = EmailMessage()
     msg["Subject"] = (
-        f"Daily GitHub Actions Report — {s['total']} runs, "
-        f"{s['failure']} failed, {s['cancelled']} cancelled — {report['end'].strftime('%d %b %Y')} IST"
+        f"Daily CI health — {s['latest_repo_success']}/{len(report['repos'])} latest repos passed, "
+        f"{s['unresolved_failures']} unresolved failures — {report['end'].strftime('%d %b %Y')} IST"
     )
     msg["From"] = MAIL_USER
     msg["To"] = TO
     msg.set_content(
         f"Consolidated CI report for {len(report['repos'])} repositories.\n"
         f"Window: {when(report['start'])} – {when(report['end'])}\n"
-        f"Total runs: {s['total']} | Passed: {s['success']} | Failed/timeouts: {s['failure']} "
-        f"| Cancelled: {s['cancelled']} | Success rate (completed, excluding cancellations): {s['success_rate']}%.\n\n"
-        "Cancelled runs are shown separately from test failures. See the attached reports for "
-        "per-repository health, failure categories, cancellation diagnostics and run links."
+        f"Raw workflow executions: {s['total']} | Passed: {s['success']} | Failed/timeouts: {s['failure']} "
+        f"| Cancelled: {s['cancelled']} | Unique repo/workflow/commit validations: {s['unique_commit_validations']}.\n"
+        f"Latest repository status: {s['latest_repo_success']} passed, {s['latest_repo_failure']} failed, "
+        f"{s['latest_repo_cancelled']} cancelled, {s['latest_repo_active']} active.\n"
+        f"Historical failures: {s['resolved_failures']} later followed by a branch success; "
+        f"{s['unresolved_failures']} have no later success in this window.\n\n"
+        "The report separates current health from historical run volume, marks later-resolved failures, "
+        "and reports cancellations separately from failures. See the PDF/DOCX for per-run diagnostics and links."
     )
     for file_path, subtype in (
         (pdf, "pdf"),
