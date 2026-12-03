@@ -186,6 +186,8 @@ def collect():
                 item = {
                     "id": source["id"],
                     "name": clean(source.get("name") or source.get("path"), 150),
+                    "workflow_id": source.get("workflow_id"),
+                    "workflow_path": clean(source.get("path"), 240),
                     "event": source.get("event", "?"),
                     "branch": clean(source.get("head_branch"), 90),
                     "branch_type": branch_type(source.get("head_branch")),
@@ -264,8 +266,12 @@ def latest_repo_health(report):
             health[run.get("result") or "unknown"] += 1
     return health
 
+def workflow_identity(run):
+    """Stable workflow identity across display-name changes."""
+    return run.get("workflow_id") or run.get("workflow_path") or run.get("name")
+
 def annotate_failure_resolution(report):
-    """A failure is resolved only if a later successful run exists on the same branch/workflow."""
+    """A failure is resolved only by a later success on the same branch and workflow."""
     for repo in report["repos"]:
         for run in repo["runs"]:
             if not is_failure_result(run.get("result")):
@@ -273,7 +279,7 @@ def annotate_failure_resolution(report):
             later_success = next((
                 candidate for candidate in repo["runs"]
                 if candidate.get("result") == "success"
-                and candidate.get("name") == run.get("name")
+                and workflow_identity(candidate) == workflow_identity(run)
                 and candidate.get("branch") == run.get("branch")
                 and candidate.get("created") and run.get("created")
                 and candidate["created"] > run["created"]
@@ -288,7 +294,7 @@ def commit_validation_metrics(report):
     for repo in report["repos"]:
         for run in repo["runs"]:
             if run.get("sha"):
-                groups[(repo["name"], run.get("name"), run["sha"])].append(run)
+                groups[(repo["name"], workflow_identity(run), run["sha"])].append(run)
     return len(groups), sum(max(0, len(items) - 1) for items in groups.values())
 
 def failure_disposition(report):

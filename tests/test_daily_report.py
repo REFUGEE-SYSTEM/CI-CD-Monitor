@@ -76,6 +76,26 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(result[("primary", "Cancelled before job start")], 1)
         self.assertEqual(result[("primary", "Cancelled during a step")], 1)
 
+    def test_failure_resolution_survives_workflow_display_name_changes(self):
+        failed = run("failure", "test_assertion_or_regression")
+        failed.update({
+            "name": ".github/workflows/ci.yml",
+            "workflow_path": ".github/workflows/ci.yml",
+            "branch": "test/end-to-end-coverage",
+            "created": datetime(2026, 12, 3, 10, tzinfo=timezone.utc),
+        })
+        passed = run("success")
+        passed.update({
+            "name": "CI",
+            "workflow_path": ".github/workflows/ci.yml",
+            "branch": "test/end-to-end-coverage",
+            "created": datetime(2026, 12, 3, 11, tzinfo=timezone.utc),
+        })
+        report = {"repos": [{"name": "REFUGEE-SYSTEM/Staff-Portal-Hub", "runs": [failed, passed]}]}
+        daily_report.annotate_failure_resolution(report)
+        self.assertEqual(failed["resolution_status"], "resolved")
+        self.assertEqual(failed["resolved_by_id"], passed["id"])
+
     def test_failure_resolution_requires_a_later_success_on_same_branch_and_workflow(self):
         earlier = run("failure", "test_assertion_or_regression")
         earlier.update({"id": 1, "name": "CI", "branch": "test/e2e", "created": datetime(2026, 12, 3, 8, tzinfo=timezone.utc), "url": "https://example.test/1"})
