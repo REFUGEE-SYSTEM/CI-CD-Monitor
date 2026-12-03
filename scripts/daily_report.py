@@ -247,6 +247,15 @@ def summary(report):
     completed = c["success"] + failures
     test_steps = Counter(result for repo in report["repos"] for run in repo["runs"] for _, _, result in run["tests"])
     branch_counts = Counter(run["branch_type"] for repo in report["repos"] for run in repo["runs"])
+    branch_results = {
+        kind: Counter(
+            run["result"]
+            for repo in report["repos"]
+            for run in repo["runs"]
+            if run["branch_type"] == kind
+        )
+        for kind in ("primary", "validation", "other")
+    }
     return {
         "total": total,
         "success": c["success"],
@@ -263,6 +272,12 @@ def summary(report):
         "primary_branch_runs": branch_counts["primary"],
         "validation_branch_runs": branch_counts["validation"],
         "other_branch_runs": branch_counts["other"],
+        "primary_branch_success": branch_results["primary"]["success"],
+        "primary_branch_failure": sum(branch_results["primary"][x] for x in ("failure", "timed_out", "startup_failure", "action_required")),
+        "primary_branch_cancelled": branch_results["primary"]["cancelled"],
+        "validation_branch_success": branch_results["validation"]["success"],
+        "validation_branch_failure": sum(branch_results["validation"][x] for x in ("failure", "timed_out", "startup_failure", "action_required")),
+        "validation_branch_cancelled": branch_results["validation"]["cancelled"],
         "success_rate": round(100 * c["success"] / completed, 1) if completed else 0.0,
         "test_steps": test_steps,
     }
@@ -342,7 +357,24 @@ def build_docx(report, path):
         cells[0].text = str(label)
         cells[1].text = str(value)
 
-    d.add_heading("2. Repository health", 1)
+    d.add_heading("2. Branch health breakdown", 1)
+    branch_table = d.add_table(rows=1, cols=5)
+    branch_table.style = "Light Shading Accent 1"
+    for cell, label in zip(branch_table.rows[0].cells, ("Branch class", "Runs", "Passed", "Failed", "Cancelled")):
+        cell.text = label
+    for label, prefix, count_key in (
+        ("Primary (develop/main)", "primary_branch", "primary_branch_runs"),
+        ("CI/test branches", "validation_branch", "validation_branch_runs"),
+        ("Other branches", "other_branch", "other_branch_runs"),
+    ):
+        cells = branch_table.add_row().cells
+        cells[0].text = label
+        cells[1].text = str(s[count_key])
+        cells[2].text = str(s[f"{prefix}_success"])
+        cells[3].text = str(s[f"{prefix}_failure"])
+        cells[4].text = str(s[f"{prefix}_cancelled"])
+
+    d.add_heading("3. Repository health", 1)
     table = d.add_table(rows=1, cols=7)
     table.style = "Light Shading Accent 1"
     for cell, label in zip(table.rows[0].cells, ("Repository", "Runs", "CI/test", "Passed", "Failed", "Cancelled", "Latest result")):
@@ -359,7 +391,7 @@ def build_docx(report, path):
         cells[5].text = str(c["cancelled"])
         cells[6].text = str(latest)
 
-    d.add_heading("3. Failure analysis", 1)
+    d.add_heading("4. Failure analysis", 1)
     groups = failure_groups(report)
     if not groups:
         d.add_paragraph("No failed workflow runs were recorded in this reporting window.")
@@ -372,7 +404,7 @@ def build_docx(report, path):
             cells = table.add_row().cells
             cells[0].text, cells[1].text, cells[2].text, cells[3].text = repo, branch_kind, category.replace("_", " "), str(count)
 
-    d.add_heading("4. Cancellation analysis", 1)
+    d.add_heading("5. Cancellation analysis", 1)
     cancelled = cancellation_groups(report)
     if not cancelled:
         d.add_paragraph("No cancelled runs were recorded.")
@@ -388,7 +420,7 @@ def build_docx(report, path):
     else:
         d.add_paragraph("No steps matching the test/quality naming rules were found.")
 
-    d.add_heading("6. Run details and diagnostics", 1)
+    d.add_heading("7. Run details and diagnostics", 1)
     for repo in report["repos"]:
         d.add_heading(repo["name"], 2)
         if repo["error"]:
@@ -463,7 +495,28 @@ def build_pdf(report, path):
         ("PADDING", (0, 0), (-1, -1), 5),
         ("FONTSIZE", (0, 0), (-1, -1), 8),
     ]))
-    story += [table, Spacer(1, 4 * mm), Paragraph("2. Repository health", styles["Heading1"])]
+    story += [table, Spacer(1, 4 * mm), Paragraph("2. Branch health breakdown", styles["Heading1"])]
+    branch_rows = [["Branch class", "Runs", "Passed", "Failed", "Cancelled"]]
+    for label, prefix, count_key in (
+        ("Primary (develop/main)", "primary_branch", "primary_branch_runs"),
+        ("CI/test branches", "validation_branch", "validation_branch_runs"),
+        ("Other branches", "other_branch", "other_branch_runs"),
+    ):
+        branch_rows.append([
+            label, str(s[count_key]), str(s[f"{prefix}_success"]),
+            str(s[f"{prefix}_failure"]), str(s[f"{prefix}_cancelled"]),
+        ])
+    branch_table = Table(branch_rows, colWidths=[66 * mm, 22 * mm, 22 * mm, 22 * mm, 22 * mm], repeatRows=1)
+    branch_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#CBD5E1")),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    story += [branch_table, Spacer(1, 8)]
+    story.append(Paragraph("3. Repository health", styles["Heading1"]))
 
     rows = [["Repository", "Runs", "CI/test", "Pass", "Fail", "Cancel", "Latest"]]
     for repo in report["repos"]:
@@ -484,7 +537,7 @@ def build_pdf(report, path):
         ("FONTSIZE", (0, 0), (-1, -1), 7),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
     ]))
-    story += [table, Spacer(1, 4 * mm), Paragraph("3. Failure analysis", styles["Heading1"])]
+    story += [table, Spacer(1, 4 * mm), Paragraph("4. Failure analysis", styles["Heading1"])]
 
     groups = failure_groups(report)
     if groups:
@@ -501,7 +554,7 @@ def build_pdf(report, path):
     else:
         story.append(Paragraph("No failed workflow runs were recorded.", styles["BodyText"]))
 
-    story += [Spacer(1, 3 * mm), Paragraph("4. Cancellation analysis", styles["Heading1"])]
+    story += [Spacer(1, 3 * mm), Paragraph("5. Cancellation analysis", styles["Heading1"])]
     cancelled = cancellation_groups(report)
     if cancelled:
         for (branch_kind, reason), count in cancelled.items():
@@ -513,7 +566,7 @@ def build_pdf(report, path):
     else:
         story.append(Paragraph("No cancelled runs were recorded.", styles["BodyText"]))
 
-    story += [Spacer(1, 3 * mm), Paragraph("5. Run details and diagnostics", styles["Heading1"])]
+    story += [Spacer(1, 3 * mm), Paragraph("6. Run details and diagnostics", styles["Heading1"])]
     for repo in report["repos"]:
         story.append(Paragraph(html.escape(repo["name"]), styles["Heading2"]))
         if repo["error"]:
@@ -616,7 +669,9 @@ def main():
         f"EMAIL_SENT recipient={TO} repos={len(report['repos'])} runs={s['total']} "
         f"success={s['success']} failures={s['failed']} timeouts={s['timed_out']} "
         f"startup_failures={s['startup_failure']} cancelled={s['cancelled']} "
-        f"primary_branch_runs={s['primary_branch_runs']} validation_branch_runs={s['validation_branch_runs']}"
+        f"primary_branch_runs={s['primary_branch_runs']} validation_branch_runs={s['validation_branch_runs']} "
+        f"primary_pass={s['primary_branch_success']} primary_fail={s['primary_branch_failure']} "
+        f"validation_pass={s['validation_branch_success']} validation_fail={s['validation_branch_failure']}"
     )
     for repo in report["repos"]:
         c = repo_counts(repo)
