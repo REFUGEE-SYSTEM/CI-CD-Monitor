@@ -39,6 +39,8 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(result["total"], 3)
         self.assertEqual(result["success"], 1)
         self.assertEqual(result["failure"], 1)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["timed_out"], 0)
         self.assertEqual(result["cancelled"], 1)
         self.assertEqual(result["success_rate"], 50.0)
 
