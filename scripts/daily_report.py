@@ -65,6 +65,14 @@ FAILURE_RULES = [
 def parse_dt(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
+def branch_type(branch):
+    branch = str(branch or "")
+    if branch in ("main", "master", "develop"):
+        return "primary"
+    if branch.startswith(("ci/", "test/")):
+        return "validation"
+    return "other"
+
 def clean(value, limit=500):
     value = str(value or "")
     value = re.sub(r"(?i)(token|password|secret|authorization)(\s*[:=]\s*)\S+", r"\1\2[REDACTED]", value)
@@ -180,6 +188,7 @@ def collect():
                     "name": clean(source.get("name") or source.get("path"), 150),
                     "event": source.get("event", "?"),
                     "branch": clean(source.get("head_branch"), 90),
+                    "branch_type": branch_type(source.get("head_branch")),
                     "sha": (source.get("head_sha") or "")[:8],
                     "status": source.get("status"),
                     "result": source.get("conclusion") or source.get("status") or "unknown",
@@ -237,6 +246,7 @@ def summary(report):
     failures = sum(c[x] for x in ("failure", "timed_out", "startup_failure", "action_required"))
     completed = c["success"] + failures
     test_steps = Counter(result for repo in report["repos"] for run in repo["runs"] for _, _, result in run["tests"])
+    branch_counts = Counter(run["branch_type"] for repo in report["repos"] for run in repo["runs"])
     return {
         "total": total,
         "success": c["success"],
@@ -250,6 +260,9 @@ def summary(report):
         "queued": c["queued"],
         "skipped": c["skipped"],
         "other": total - c["success"] - failures - c["cancelled"] - c["in_progress"] - c["queued"] - c["skipped"],
+        "primary_branch_runs": branch_counts["primary"],
+        "validation_branch_runs": branch_counts["validation"],
+        "other_branch_runs": branch_counts["other"],
         "success_rate": round(100 * c["success"] / completed, 1) if completed else 0.0,
         "test_steps": test_steps,
     }
@@ -259,7 +272,7 @@ def failure_groups(report):
     for repo in report["repos"]:
         for run in repo["runs"]:
             if run["failure_category"]:
-                groups[(repo["name"], run["failure_category"])] += 1
+                groups[(repo["name"], run["branch_type"], run["failure_category"])] += 1
     return sorted(groups.items(), key=lambda item: (-item[1], item[0]))
 
 def cancellation_groups(report):
@@ -274,7 +287,7 @@ def cancellation_groups(report):
                     label = "Cancelled during a step"
                 else:
                     label = "Cancelled after job start"
-                groups[label] += 1
+                groups[(run["branch_type"], label)] += 1
     return groups
 
 def when(value):
@@ -308,6 +321,9 @@ def build_docx(report, path):
     table.rows[0].cells[1].text = "Value"
     values = [
         ("Total workflow runs", s["total"]),
+        ("Primary branch runs (develop/main)", s["primary_branch_runs"]),
+        ("CI/test branch runs", s["validation_branch_runs"]),
+        ("Other branch runs", s["other_branch_runs"]),
         ("Successful", s["success"]),
         ("Failed", s["failed"]),
         ("Timed out", s["timed_out"]),
@@ -327,9 +343,9 @@ def build_docx(report, path):
         cells[1].text = str(value)
 
     d.add_heading("2. Repository health", 1)
-    table = d.add_table(rows=1, cols=6)
+    table = d.add_table(rows=1, cols=7)
     table.style = "Light Shading Accent 1"
-    for cell, label in zip(table.rows[0].cells, ("Repository", "Runs", "Passed", "Failed", "Cancelled", "Latest result")):
+    for cell, label in zip(table.rows[0].cells, ("Repository", "Runs", "CI/test", "Passed", "Failed", "Cancelled", "Latest result")):
         cell.text = label
     for repo in report["repos"]:
         c = repo_counts(repo)
@@ -337,23 +353,24 @@ def build_docx(report, path):
         cells = table.add_row().cells
         cells[0].text = repo["name"]
         cells[1].text = str(sum(c.values()))
-        cells[2].text = str(c["success"])
-        cells[3].text = str(sum(c[x] for x in ("failure", "timed_out", "startup_failure", "action_required")))
-        cells[4].text = str(c["cancelled"])
-        cells[5].text = str(latest)
+        cells[2].text = str(sum(run["branch_type"] == "validation" for run in repo["runs"]))
+        cells[3].text = str(c["success"])
+        cells[4].text = str(sum(c[x] for x in ("failure", "timed_out", "startup_failure", "action_required")))
+        cells[5].text = str(c["cancelled"])
+        cells[6].text = str(latest)
 
     d.add_heading("3. Failure analysis", 1)
     groups = failure_groups(report)
     if not groups:
         d.add_paragraph("No failed workflow runs were recorded in this reporting window.")
     else:
-        table = d.add_table(rows=1, cols=3)
+        table = d.add_table(rows=1, cols=4)
         table.style = "Light Shading Accent 1"
-        for cell, label in zip(table.rows[0].cells, ("Repository", "Failure category", "Runs")):
+        for cell, label in zip(table.rows[0].cells, ("Repository", "Branch type", "Failure category", "Runs")):
             cell.text = label
-        for (repo, category), count in groups:
+        for (repo, branch_kind, category), count in groups:
             cells = table.add_row().cells
-            cells[0].text, cells[1].text, cells[2].text = repo, category.replace("_", " "), str(count)
+            cells[0].text, cells[1].text, cells[2].text, cells[3].text = repo, branch_kind, category.replace("_", " "), str(count)
 
     d.add_heading("4. Cancellation analysis", 1)
     cancelled = cancellation_groups(report)
@@ -361,8 +378,8 @@ def build_docx(report, path):
         d.add_paragraph("No cancelled runs were recorded.")
     else:
         d.add_paragraph("Cancellation is reported separately from test failure. GitHub's run API does not disclose who cancelled a run or the exact reason.")
-        for reason, count in cancelled.items():
-            d.add_paragraph(f"{reason}: {count}", style="List Bullet")
+        for (branch_kind, reason), count in cancelled.items():
+            d.add_paragraph(f"{branch_kind} branch — {reason}: {count}", style="List Bullet")
 
     d.add_heading("5. Test and quality-step signals", 1)
     if s["test_steps"]:
@@ -383,7 +400,7 @@ def build_docx(report, path):
         for run in repo["runs"]:
             d.add_heading(f"{run['name']} — {str(run['result']).upper()}", 3)
             d.add_paragraph(
-                f"Run #{run['id']} | {run['event']} | {run['branch']} | {run['sha']} | "
+                f"Run #{run['id']} | {run['event']} | {run['branch']} ({run['branch_type']}) | {run['sha']} | "
                 f"{when(run['created'])} | Duration: {duration(run)}"
             )
             d.add_paragraph(run["url"])
@@ -422,6 +439,9 @@ def build_pdf(report, path):
     rows = [
         ["Measure", "Value"],
         ["Total workflow runs", str(s["total"])],
+        ["Primary branch runs (develop/main)", str(s["primary_branch_runs"])],
+        ["CI/test branch runs", str(s["validation_branch_runs"])],
+        ["Other branch runs", str(s["other_branch_runs"])],
         ["Successful", str(s["success"])],
         ["Failed", str(s["failed"])],
         ["Timed out", str(s["timed_out"])],
@@ -445,17 +465,19 @@ def build_pdf(report, path):
     ]))
     story += [table, Spacer(1, 4 * mm), Paragraph("2. Repository health", styles["Heading1"])]
 
-    rows = [["Repository", "Runs", "Pass", "Fail", "Cancel", "Latest"]]
+    rows = [["Repository", "Runs", "CI/test", "Pass", "Fail", "Cancel", "Latest"]]
     for repo in report["repos"]:
         c = repo_counts(repo)
         latest = repo["runs"][0]["result"] if repo["runs"] else ("collection error" if repo["error"] else "no runs")
         rows.append([
             repo["name"].replace("REFUGEE-SYSTEM/", ""),
-            str(sum(c.values())), str(c["success"]),
+            str(sum(c.values())),
+            str(sum(run["branch_type"] == "validation" for run in repo["runs"])),
+            str(c["success"]),
             str(sum(c[x] for x in ("failure", "timed_out", "startup_failure", "action_required"))),
             str(c["cancelled"]), str(latest),
         ])
-    table = Table(rows, colWidths=[53 * mm, 15 * mm, 15 * mm, 15 * mm, 18 * mm, 34 * mm], repeatRows=1)
+    table = Table(rows, colWidths=[44 * mm, 12 * mm, 16 * mm, 12 * mm, 14 * mm, 16 * mm, 32 * mm], repeatRows=1)
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E2EC")),
         ("GRID", (0, 0), (-1, -1), .3, colors.grey),
@@ -466,10 +488,10 @@ def build_pdf(report, path):
 
     groups = failure_groups(report)
     if groups:
-        rows = [["Repository", "Category", "Runs"]]
-        rows += [[repo.replace("REFUGEE-SYSTEM/", ""), category.replace("_", " "), str(count)]
-                 for (repo, category), count in groups]
-        table = Table(rows, colWidths=[65 * mm, 60 * mm, 20 * mm], repeatRows=1)
+        rows = [["Repository", "Branch type", "Category", "Runs"]]
+        rows += [[repo.replace("REFUGEE-SYSTEM/", ""), branch_kind, category.replace("_", " "), str(count)]
+                 for (repo, branch_kind, category), count in groups]
+        table = Table(rows, colWidths=[48 * mm, 25 * mm, 55 * mm, 15 * mm], repeatRows=1)
         table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E2EC")),
             ("GRID", (0, 0), (-1, -1), .3, colors.grey),
@@ -482,8 +504,8 @@ def build_pdf(report, path):
     story += [Spacer(1, 3 * mm), Paragraph("4. Cancellation analysis", styles["Heading1"])]
     cancelled = cancellation_groups(report)
     if cancelled:
-        for reason, count in cancelled.items():
-            story.append(Paragraph(f"{html.escape(reason)}: {count}", styles["SmallReport"]))
+        for (branch_kind, reason), count in cancelled.items():
+            story.append(Paragraph(f"{html.escape(branch_kind)} branch — {html.escape(reason)}: {count}", styles["SmallReport"]))
         story.append(Paragraph(
             "GitHub's run API does not disclose the cancellation actor or exact reason. "
             "Cancelled runs are not counted as test failures.", styles["TinyReport"]
@@ -504,7 +526,7 @@ def build_pdf(report, path):
             block = [
                 Paragraph(html.escape(f"{run['name']} — {str(run['result']).upper()}"), styles["Heading3"]),
                 Paragraph(html.escape(
-                    f"Run #{run['id']} | {run['event']} | {run['branch']} | {run['sha']} | "
+                    f"Run #{run['id']} | {run['event']} | {run['branch']} ({run['branch_type']}) | {run['sha']} | "
                     f"{when(run['created'])} | Duration: {duration(run)}"
                 ), styles["TinyReport"]),
                 Paragraph(
@@ -593,7 +615,8 @@ def main():
     print(
         f"EMAIL_SENT recipient={TO} repos={len(report['repos'])} runs={s['total']} "
         f"success={s['success']} failures={s['failed']} timeouts={s['timed_out']} "
-        f"startup_failures={s['startup_failure']} cancelled={s['cancelled']}"
+        f"startup_failures={s['startup_failure']} cancelled={s['cancelled']} "
+        f"primary_branch_runs={s['primary_branch_runs']} validation_branch_runs={s['validation_branch_runs']}"
     )
     for repo in report["repos"]:
         c = repo_counts(repo)
