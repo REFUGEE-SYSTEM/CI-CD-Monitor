@@ -28,12 +28,13 @@ The recipient is `kumarangad91289@gmail.com`.
 
 The workflow generates a combined PDF and DOCX, emails both, and uploads the reports plus a machine-readable JSON snapshot as a 30-day artifact. Reports include:
 
-1. Executive summary with total, success, failure/timeout, cancellation, queued, skipped and in-progress runs.
-2. Per-repository health table and latest status.
-3. Failure categories grouped by repository (dependency/import, configuration, image pull, service readiness, API contract, assertion, timeout, and other).
-4. Cancellation analysis kept separate from failures. The GitHub Actions API does not expose the cancellation actor or exact reason; the report says so rather than guessing.
-5. Test and quality workflow-step outcomes.
-6. Run-level details, commit, branch, event, duration, links and redacted diagnostic excerpts.
+1. Executive summary separates raw workflow executions from unique repository/workflow/commit validations and calls out same-commit push/PR duplicates.
+2. Latest repository health shows the newest run for each repository in the reporting window, including branch, event, result and timestamp.
+3. Historical run totals remain available by repository and branch class, so past failures do not masquerade as current health.
+4. Failure analysis groups diagnostic causes and marks each failure as later-resolved only when a subsequent successful run exists on the same branch and workflow. Failures without a later success remain unresolved.
+5. Cancellation analysis is separate from failures. The GitHub Actions API does not expose the cancellation actor or exact reason; the report states this limitation rather than guessing.
+6. Test and quality workflow-step outcomes are reported as workflow-step signals, not individual test-case counts.
+7. Run-level details include commit, branch, event, duration, links, failure disposition and redacted diagnostic excerpts.
 
 Exact individual test-case totals require source workflows to publish JUnit, TRX or Playwright result artifacts. A count of workflow steps is not presented as a count of test cases.
 
