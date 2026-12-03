@@ -404,7 +404,7 @@ def cancellation_groups(report):
                 reason = run["cancellation_reason"] or "Cancellation reason unavailable"
                 if "failed job(s)" in reason:
                     label = "Cancelled with failed job"
-                elif "before any job started" in reason:
+                elif "before" in reason and "job started" in reason:
                     label = "Cancelled before job start"
                 elif "Interrupted during step" in reason:
                     label = "Cancelled during a step"
