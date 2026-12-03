@@ -43,7 +43,6 @@ jobs:
 
   report:
     name: Generate and email daily report
-    if: github.event_name != 'push'
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 25
