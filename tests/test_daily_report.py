@@ -1,0 +1,87 @@
+import os
+import sys
+import unittest
+from collections import Counter
+from datetime import datetime, timezone
+
+os.environ.setdefault("GH_TOKEN", "unit-test-token")
+os.environ.setdefault("GMAIL_APP_PASSWORD", "unit-test-password")
+os.environ.setdefault("REPOSITORIES", "REFUGEE-SYSTEM/CI-CD-Monitor")
+sys.path.insert(0, "scripts")
+
+import daily_report
+
+
+def run(result, category=None, cancelled_reason=None, errors=None, jobs=None):
+    return {
+        "result": result,
+        "failure_category": category,
+        "cancellation_reason": cancelled_reason,
+        "errors": errors or [],
+        "jobs": jobs or [],
+        "tests": [],
+        "created": datetime.now(timezone.utc),
+    }
+
+
+class DailyReportTests(unittest.TestCase):
+    def test_summary_keeps_cancellations_out_of_failure_rate(self):
+        report = {
+            "repos": [
+                {"runs": [
+                    run("success"),
+                    run("failure", "test_assertion_or_regression"),
+                    run("cancelled", cancelled_reason="Cancelled before a job started"),
+                ]}
+            ]
+        }
+        result = daily_report.summary(report)
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["success"], 1)
+        self.assertEqual(result["failure"], 1)
+        self.assertEqual(result["cancelled"], 1)
+        self.assertEqual(result["success_rate"], 50.0)
+
+    def test_failure_classification_distinguishes_common_causes(self):
+        cases = [
+            ("ModuleNotFoundError: No module named pytest", "dependency_or_import"),
+            ("Error: manifest unknown while pulling image", "container_image_or_registry"),
+            ("curl: connection refused", "service_startup_or_readiness"),
+            ("AssertionError: expected 422 got 400", "http_or_api_contract"),
+            ("The step timed out after 10 minutes", "timeout_or_hang"),
+        ]
+        for message, expected in cases:
+            with self.subTest(message=message):
+                item = run("failure", errors=[("job", "failure", [message])])
+                self.assertEqual(daily_report.classify_failure(item), expected)
+
+    def test_cancelled_runs_are_separately_grouped(self):
+        report = {
+            "repos": [
+                {"runs": [
+                    run("cancelled", cancelled_reason="Cancelled before a job started"),
+                    run("cancelled", cancelled_reason="Interrupted during step: Build"),
+                ]}
+            ]
+        }
+        result = daily_report.cancellation_groups(report)
+        self.assertEqual(result["Cancelled before job start"], 1)
+        self.assertEqual(result["Cancelled during a step"], 1)
+
+    def test_per_repository_failure_groups_are_aggregated(self):
+        report = {
+            "repos": [
+                {"name": "REFUGEE-SYSTEM/PBMS", "runs": [
+                    run("failure", "dependency_or_import"),
+                    run("failure", "dependency_or_import"),
+                    run("failure", "service_startup_or_readiness"),
+                ]}
+            ]
+        }
+        groups = dict(daily_report.failure_groups(report))
+        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "dependency_or_import")], 2)
+        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "service_startup_or_readiness")], 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
