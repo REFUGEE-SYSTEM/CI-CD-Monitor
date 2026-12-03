@@ -76,6 +76,53 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(result[("primary", "Cancelled before job start")], 1)
         self.assertEqual(result[("primary", "Cancelled during a step")], 1)
 
+    def test_failure_resolution_requires_a_later_success_on_same_branch_and_workflow(self):
+        earlier = run("failure", "test_assertion_or_regression")
+        earlier.update({"id": 1, "name": "CI", "branch": "test/e2e", "created": datetime(2026, 12, 3, 8, tzinfo=timezone.utc), "url": "https://example.test/1"})
+        later = run("success")
+        later.update({"id": 2, "name": "CI", "branch": "test/e2e", "created": datetime(2026, 12, 3, 9, tzinfo=timezone.utc), "url": "https://example.test/2"})
+        unrelated = run("success")
+        unrelated.update({"id": 3, "name": "CI", "branch": "develop", "created": datetime(2026, 12, 3, 10, tzinfo=timezone.utc)})
+        report = {"repos": [{"name": "REFUGEE-SYSTEM/PBMS", "runs": [earlier, later, unrelated]}]}
+
+        daily_report.annotate_failure_resolution(report)
+
+        self.assertEqual(earlier["resolution_status"], "resolved")
+        self.assertEqual(earlier["resolved_by_id"], 2)
+        self.assertNotIn("resolution_status", later)
+
+    def test_commit_metrics_collapse_push_and_pr_for_same_commit(self):
+        push = run("success")
+        push.update({"name": "CI", "sha": "abc12345", "event": "push"})
+        pr = run("success")
+        pr.update({"name": "CI", "sha": "abc12345", "event": "pull_request"})
+        other_commit = run("failure", "test_assertion_or_regression")
+        other_commit.update({"name": "CI", "sha": "def67890", "event": "push"})
+        report = {"repos": [{"name": "REFUGEE-SYSTEM/PBMS", "runs": [push, pr, other_commit]}]}
+
+        unique, duplicate_events = daily_report.commit_validation_metrics(report)
+
+        self.assertEqual(unique, 2)
+        self.assertEqual(duplicate_events, 1)
+
+    def test_summary_separates_latest_repo_health_from_historical_run_totals(self):
+        older = run("failure", "test_assertion_or_regression")
+        older.update({"name": "CI", "branch": "test/e2e", "sha": "abc12345", "created": datetime(2026, 12, 3, 8, tzinfo=timezone.utc)})
+        newer = run("success")
+        newer.update({"name": "CI", "branch": "test/e2e", "sha": "def67890", "created": datetime(2026, 12, 3, 9, tzinfo=timezone.utc)})
+        report = {"repos": [{"name": "REFUGEE-SYSTEM/PBMS", "runs": [older, newer]}]}
+        daily_report.annotate_failure_resolution(report)
+
+        result = daily_report.summary(report)
+
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["failure"], 1)
+        self.assertEqual(result["resolved_failures"], 1)
+        self.assertEqual(result["unresolved_failures"], 0)
+        self.assertEqual(result["latest_repo_success"], 1)
+        self.assertEqual(result["latest_repo_failure"], 0)
+        self.assertEqual(result["unique_commit_validations"], 2)
+
     def test_per_repository_failure_groups_are_aggregated(self):
         report = {
             "repos": [
