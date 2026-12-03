@@ -413,7 +413,7 @@ def build_docx(report, path):
         for (branch_kind, reason), count in cancelled.items():
             d.add_paragraph(f"{branch_kind} branch — {reason}: {count}", style="List Bullet")
 
-    d.add_heading("5. Test and quality-step signals", 1)
+    d.add_heading("6. Test and quality-step signals", 1)
     if s["test_steps"]:
         for result, count in sorted(s["test_steps"].items()):
             d.add_paragraph(f"{result}: {count} workflow steps", style="List Bullet")
@@ -566,7 +566,14 @@ def build_pdf(report, path):
     else:
         story.append(Paragraph("No cancelled runs were recorded.", styles["BodyText"]))
 
-    story += [Spacer(1, 3 * mm), Paragraph("6. Run details and diagnostics", styles["Heading1"])]
+    story += [Spacer(1, 3 * mm), Paragraph("6. Test and quality-step signals", styles["Heading1"])]
+    if s["test_steps"]:
+        for result, count in sorted(s["test_steps"].items()):
+            story.append(Paragraph(f"{html.escape(result)}: {count} workflow steps", styles["SmallReport"]))
+    else:
+        story.append(Paragraph("No steps matching the test/quality naming rules were found.", styles["BodyText"]))
+
+    story += [Spacer(1, 3 * mm), Paragraph("7. Run details and diagnostics", styles["Heading1"])]
     for repo in report["repos"]:
         story.append(Paragraph(html.escape(repo["name"]), styles["Heading2"]))
         if repo["error"]:
