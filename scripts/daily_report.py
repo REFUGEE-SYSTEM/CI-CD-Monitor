@@ -278,6 +278,9 @@ def summary(report):
         "validation_branch_success": branch_results["validation"]["success"],
         "validation_branch_failure": sum(branch_results["validation"][x] for x in ("failure", "timed_out", "startup_failure", "action_required")),
         "validation_branch_cancelled": branch_results["validation"]["cancelled"],
+        "other_branch_success": branch_results["other"]["success"],
+        "other_branch_failure": sum(branch_results["other"][x] for x in ("failure", "timed_out", "startup_failure", "action_required")),
+        "other_branch_cancelled": branch_results["other"]["cancelled"],
         "success_rate": round(100 * c["success"] / completed, 1) if completed else 0.0,
         "test_steps": test_steps,
     }
