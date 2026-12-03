@@ -1,6 +1,9 @@
 name: Daily Cross-Repository CI Report
 
 on:
+  push:
+    paths:
+      - ".github/workflows/daily-report.yml"
   schedule:
     # 11:00 AM Asia/Kolkata (UTC+05:30)
     - cron: "30 5 * * *"
