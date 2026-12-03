@@ -94,6 +94,7 @@ class DailyReportTests(unittest.TestCase):
     def test_failure_resolution_survives_workflow_display_name_changes(self):
         failed = run("failure", "test_assertion_or_regression")
         failed.update({
+            "id": 1001,
             "name": ".github/workflows/ci.yml",
             "workflow_path": ".github/workflows/ci.yml",
             "branch": "test/end-to-end-coverage",
@@ -101,6 +102,7 @@ class DailyReportTests(unittest.TestCase):
         })
         passed = run("success")
         passed.update({
+            "id": 1002,
             "name": "CI",
             "workflow_path": ".github/workflows/ci.yml",
             "branch": "test/end-to-end-coverage",
