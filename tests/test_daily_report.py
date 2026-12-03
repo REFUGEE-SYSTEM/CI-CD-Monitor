@@ -123,7 +123,41 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(result["latest_repo_failure"], 0)
         self.assertEqual(result["unique_commit_validations"], 2)
 
-    def test_per_repository_failure_groups_are_aggregated(self):
+    def test_latest_health_counts_pass_fail_cancelled_and_missing_repositories(self):
+        report = {
+            "repos": [
+                {"name": "REFUGEE-SYSTEM/A", "runs": [run("success")]},
+                {"name": "REFUGEE-SYSTEM/B", "runs": [run("failure", "test_assertion_or_regression")]},
+                {"name": "REFUGEE-SYSTEM/C", "runs": [run("cancelled")]},
+                {"name": "REFUGEE-SYSTEM/D", "runs": [], "error": None},
+                {"name": "REFUGEE-SYSTEM/E", "runs": [], "error": "API rate limit"},
+            ]
+        }
+        result = daily_report.summary(report)
+        self.assertEqual(result["repositories_total"], 5)
+        self.assertEqual(result["latest_repo_success"], 1)
+        self.assertEqual(result["latest_repo_failure"], 1)
+        self.assertEqual(result["latest_repo_cancelled"], 1)
+        self.assertEqual(result["latest_repo_no_run"], 1)
+        self.assertEqual(result["latest_repo_collection_error"], 1)
+
+    def test_email_body_separates_latest_health_from_historical_failures(self):
+        failed = run("failure", "test_assertion_or_regression")
+        failed.update({"name": "CI", "branch": "test/e2e", "sha": "abc12345",
+                       "created": datetime(2026, 12, 3, 8, tzinfo=timezone.utc)})
+        passed = run("success")
+        passed.update({"name": "CI", "branch": "test/e2e", "sha": "def67890",
+                       "created": datetime(2026, 12, 3, 9, tzinfo=timezone.utc)})
+        report = {"hours": 24, "repos": [{"name": "REFUGEE-SYSTEM/PBMS", "runs": [failed, passed]}]}
+        daily_report.annotate_failure_resolution(report)
+        body = daily_report.email_body(report)
+        self.assertIn("CURRENT HEALTH", body)
+        self.assertIn("1/1", body)
+        self.assertIn("Historical activity", body)
+        self.assertIn("1 historical failures were followed", body)
+        self.assertIn("0 remain unresolved", body)
+
+    def test_per_repository_failure_groups_preserve_resolution_disposition(self):
         report = {
             "repos": [
                 {"name": "REFUGEE-SYSTEM/PBMS", "runs": [
@@ -134,8 +168,8 @@ class DailyReportTests(unittest.TestCase):
             ]
         }
         groups = dict(daily_report.failure_groups(report))
-        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "primary", "dependency_or_import")], 2)
-        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "primary", "service_startup_or_readiness")], 1)
+        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "primary", "dependency_or_import", "unresolved")], 2)
+        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "primary", "service_startup_or_readiness", "unresolved")], 1)
 
 
 if __name__ == "__main__":
