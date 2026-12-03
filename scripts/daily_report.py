@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Daily consolidated GitHub Actions report for the REFUGEE-SYSTEM repositories."""
+"""Daily, evidence-based GitHub Actions report for REFUGEE-SYSTEM."""
 from __future__ import annotations
-import html, os, re, smtplib, zipfile, io
-from collections import Counter
+
+import html
+import io
+import json
+import os
+import re
+import smtplib
+import zipfile
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -15,197 +22,572 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+from reportlab.platypus import (
+    KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+)
 
 TOKEN = os.environ["GH_TOKEN"].strip()
-MAIL_USER = os.environ["GMAIL_USERNAME"].strip()
+MAIL_USER = os.environ.get("GMAIL_USERNAME", "kumarangad91289@gmail.com").strip()
 MAIL_PASS = os.environ["GMAIL_APP_PASSWORD"].strip()
 TO = os.environ.get("REPORT_TO", "kumarangad91289@gmail.com")
 TZ = ZoneInfo(os.environ.get("REPORT_TIMEZONE", "Asia/Kolkata"))
 HOURS = int(os.environ.get("REPORT_HOURS", "24"))
 REPOS = [x.strip() for x in os.environ["REPOSITORIES"].replace("\n", "").split(",") if x.strip()]
-OUT = Path("output"); OUT.mkdir(exist_ok=True)
-S = requests.Session()
-S.headers.update({"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json",
-                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "refugee-system-ci-reporter"})
+OUT = Path("output")
+OUT.mkdir(exist_ok=True)
 
-def parse_dt(v):
-    return datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None
+SESSION = requests.Session()
+SESSION.headers.update({
+    "Authorization": f"Bearer {TOKEN}",
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "refugee-system-ci-reporter",
+})
 
-def clean(v, limit=500):
-    v = str(v or "")
-    v = re.sub(r"(?i)(token|password|secret|authorization)(\s*[:=]\s*)\S+", r"\1\2[REDACTED]", v)
-    v = re.sub(r"gh[pousr]_[A-Za-z0-9_]{20,}", "[REDACTED_TOKEN]", v)
-    v = re.sub(r"(?i)Bearer\s+\S+", "Bearer [REDACTED]", v)
-    return v[:limit]
+TEST_STEP_RE = re.compile(
+    r"test|playwright|pytest|jest|vitest|lint|build|contract|smoke|e2e|coverage|"
+    r"unittest|ruff|mypy|compile|validate|check",
+    re.I,
+)
 
-def get(url, params=None):
-    r = S.get(url, params=params, timeout=45)
-    if r.status_code >= 400:
-        raise RuntimeError(f"GitHub API {r.status_code}: {clean(r.text, 300)}")
-    return r
+FAILURE_RULES = [
+    ("timeout_or_hang", re.compile(r"timed out|timeout|deadline exceeded", re.I)),
+    ("container_image_or_registry", re.compile(r"manifest unknown|pull access denied|no matching manifest|failed to pull|image.*not found", re.I)),
+    ("missing_configuration_or_secret", re.compile(r"required environment|missing (?:env|secret|variable)|not set|no such file or directory.*\.env|password.*required", re.I)),
+    ("dependency_or_import", re.compile(r"ModuleNotFoundError|ImportError|No module named|npm ERR!|pip install.*failed|Cannot find module|test collection", re.I)),
+    ("service_startup_or_readiness", re.compile(r"connection refused|connection reset|unhealthy|health check|service.*not ready|could not connect", re.I)),
+    ("http_or_api_contract", re.compile(r"HTTP [45]\d\d|status code [45]\d\d|404 NOT FOUND|422.*400|unexpected response|non-json", re.I)),
+    ("test_assertion_or_regression", re.compile(r"AssertionError|assert .*failed|expected .* (?:got|received)|FAILED \(", re.I)),
+    ("compose_or_configuration", re.compile(r"docker compose config|yaml.*error|invalid compose|syntax error", re.I)),
+    ("cache_or_artifact", re.compile(r"cache.*(miss|path|not found)|artifact.*not found", re.I)),
+]
+
+def parse_dt(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+def clean(value, limit=500):
+    value = str(value or "")
+    value = re.sub(r"(?i)(token|password|secret|authorization)(\s*[:=]\s*)\S+", r"\1\2[REDACTED]", value)
+    value = re.sub(r"gh[pousr]_[A-Za-z0-9_]{20,}", "[REDACTED_TOKEN]", value)
+    value = re.sub(r"(?i)Bearer\s+\S+", "Bearer [REDACTED]", value)
+    return value[:limit]
+
+def api_get(url, params=None, raw=False):
+    response = SESSION.get(url, params=params, timeout=60)
+    if response.status_code >= 400:
+        raise RuntimeError(f"GitHub API {response.status_code}: {clean(response.text, 300)}")
+    return response.content if raw else response.json()
 
 def list_runs(repo, start, end):
     found = []
     for page in range(1, 11):
-        data = get(f"https://api.github.com/repos/{repo}/actions/runs",
-                   {"per_page": 100, "page": page, "created": f">={start.strftime('%Y-%m-%dT%H:%M:%SZ')}"}).json()
+        data = api_get(
+            f"https://api.github.com/repos/{repo}/actions/runs",
+            {"per_page": 100, "page": page, "created": f">={start.strftime('%Y-%m-%dT%H:%M:%SZ')}"},
+        )
         batch = data.get("workflow_runs", [])
         for run in batch:
             created = parse_dt(run.get("created_at"))
             if created and start <= created <= end:
                 found.append(run)
-        if len(batch) < 100 or any(parse_dt(x.get("created_at")) and parse_dt(x["created_at"]) < start for x in batch):
+        oldest = min(
+            (parse_dt(x.get("created_at")) for x in batch if x.get("created_at")),
+            default=None,
+        )
+        if len(batch) < 100 or (oldest and oldest < start):
             break
     return found
 
 def jobs_for(repo, run_id):
-    return get(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs",
-               {"per_page": 100}).json().get("jobs", [])
+    return api_get(
+        f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs",
+        {"per_page": 100},
+    ).get("jobs", [])
 
 def failed_log(repo, job_id):
     try:
-        raw = get(f"https://api.github.com/repos/{repo}/actions/jobs/{job_id}/logs").content
+        raw = api_get(
+            f"https://api.github.com/repos/{repo}/actions/jobs/{job_id}/logs",
+            raw=True,
+        )
         if raw[:2] == b"PK":
-            with zipfile.ZipFile(io.BytesIO(raw)) as z:
-                raw = "\n".join(z.read(n).decode("utf-8", "replace") for n in z.namelist() if not n.endswith("/")).encode()
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                raw = "\n".join(
+                    archive.read(name).decode("utf-8", "replace")
+                    for name in archive.namelist() if not name.endswith("/")
+                ).encode()
         lines = raw.decode("utf-8", "replace").splitlines()
-        rx = re.compile(r"error|failed|failure|timed out|timeout|exception|denied|cancelled|canceled", re.I)
+        pattern = re.compile(
+            r"error|failed|failure|timed out|timeout|exception|denied|assert|"
+            r"not found|connection refused|connection reset|expected",
+            re.I,
+        )
         excerpt = []
-        for i, line in enumerate(lines):
-            if rx.search(line):
-                for x in lines[max(0, i-1):min(len(lines), i+2)]:
-                    x = clean(x, 300)
-                    if x not in excerpt: excerpt.append(x)
-                if len(excerpt) >= 24: break
-        return excerpt[-24:] or [clean(x, 300) for x in lines[-8:]]
-    except Exception as e:
-        return [f"Log retrieval warning: {clean(e, 250)}"]
+        for index, line in enumerate(lines):
+            if pattern.search(line):
+                for candidate in lines[max(0, index - 1):min(len(lines), index + 2)]:
+                    candidate = clean(candidate, 320)
+                    if candidate and candidate not in excerpt:
+                        excerpt.append(candidate)
+                if len(excerpt) >= 24:
+                    break
+        return excerpt[-24:] or [clean(line, 320) for line in lines[-8:]]
+    except Exception as exc:
+        return [f"Log retrieval warning: {clean(exc, 250)}"]
+
+def classify_failure(run):
+    text = " ".join(
+        [run.get("name", "")]
+        + [step.get("name", "") for job in run.get("jobs", []) for step in job.get("steps", [])]
+        + [line for _, _, lines in run.get("errors", []) for line in lines]
+    )
+    for category, pattern in FAILURE_RULES:
+        if pattern.search(text):
+            return category
+    return "unclassified_failure"
+
+def cancellation_reason(run):
+    jobs = run.get("jobs", [])
+    started_jobs = [job for job in jobs if job.get("started_at")]
+    cancelled_steps = [
+        step.get("name")
+        for job in jobs for step in job.get("steps", [])
+        if step.get("conclusion") == "cancelled"
+    ]
+    if not started_jobs:
+        return "Cancelled before a job started; GitHub does not expose the actor or reason (possible manual cancellation or pending-run replacement)."
+    if cancelled_steps:
+        return "Interrupted during step: " + ", ".join(dict.fromkeys(cancelled_steps[:3])) + "; GitHub does not expose the cancellation actor/reason."
+    return "Job cancelled after starting; GitHub does not expose the cancellation actor/reason."
 
 def collect():
-    end = datetime.now(timezone.utc); start = end - timedelta(hours=HOURS)
-    report = {"start": start.astimezone(TZ), "end": end.astimezone(TZ), "repos": []}
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(hours=HOURS)
+    report = {
+        "generated_at": end.astimezone(TZ),
+        "start": start.astimezone(TZ),
+        "end": end.astimezone(TZ),
+        "hours": HOURS,
+        "repos": [],
+    }
     for repo in REPOS:
         section = {"name": repo, "runs": [], "error": None}
         try:
-            for run in list_runs(repo, start, end):
-                item = {"id": run["id"], "name": clean(run.get("name") or run.get("path"), 150),
-                        "event": run.get("event", "?"), "branch": clean(run.get("head_branch"), 80),
-                        "sha": (run.get("head_sha") or "")[:8], "status": run.get("status"),
-                        "result": run.get("conclusion") or run.get("status"), "url": run.get("html_url", ""),
-                        "created": parse_dt(run.get("created_at")), "jobs": [], "tests": [], "errors": []}
+            runs = list_runs(repo, start, end)
+            for source in runs:
+                item = {
+                    "id": source["id"],
+                    "name": clean(source.get("name") or source.get("path"), 150),
+                    "event": source.get("event", "?"),
+                    "branch": clean(source.get("head_branch"), 90),
+                    "sha": (source.get("head_sha") or "")[:8],
+                    "status": source.get("status"),
+                    "result": source.get("conclusion") or source.get("status") or "unknown",
+                    "url": source.get("html_url", ""),
+                    "created": parse_dt(source.get("created_at")),
+                    "started": parse_dt(source.get("run_started_at")),
+                    "updated": parse_dt(source.get("updated_at")),
+                    "jobs": [],
+                    "tests": [],
+                    "errors": [],
+                    "failure_category": None,
+                    "cancellation_reason": None,
+                }
                 try:
-                    item["jobs"] = jobs_for(repo, run["id"])
+                    item["jobs"] = jobs_for(repo, source["id"])
                     for job in item["jobs"]:
                         for step in job.get("steps", []):
-                            name = clean(step.get("name"), 160)
-                            if re.search(r"test|playwright|pytest|jest|vitest|lint|build|contract|smoke|e2e|coverage", name, re.I):
-                                item["tests"].append((clean(job.get("name"), 100), name, step.get("conclusion") or step.get("status") or "?"))
-                        if job.get("conclusion") in ("failure", "timed_out", "cancelled", "action_required"):
-                            item["errors"].append((clean(job.get("name"), 100), job.get("conclusion"), failed_log(repo, job["id"])))
-                except Exception as e:
-                    item["errors"].append(("Job details unavailable", "collection_error", [clean(e)]))
+                            step_name = clean(step.get("name"), 160)
+                            if TEST_STEP_RE.search(step_name):
+                                item["tests"].append((
+                                    clean(job.get("name"), 100),
+                                    step_name,
+                                    step.get("conclusion") or step.get("status") or "?",
+                                ))
+                        if job.get("conclusion") in ("failure", "timed_out", "action_required"):
+                            item["errors"].append((
+                                clean(job.get("name"), 100),
+                                job.get("conclusion"),
+                                failed_log(repo, job["id"]),
+                            ))
+                except Exception as exc:
+                    item["errors"].append((
+                        "Job details unavailable", "collection_error", [clean(exc)]
+                    ))
+                if item["result"] in ("failure", "timed_out", "startup_failure", "action_required"):
+                    item["failure_category"] = classify_failure(item)
+                elif item["result"] == "cancelled":
+                    item["cancellation_reason"] = cancellation_reason(item)
                 section["runs"].append(item)
-        except Exception as e:
-            section["error"] = clean(e)
+        except Exception as exc:
+            section["error"] = clean(exc)
+        section["runs"].sort(key=lambda run: run["created"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
         report["repos"].append(section)
     return report
 
 def counts(report):
-    c = Counter(x["result"] for r in report["repos"] for x in r["runs"])
-    return c
+    return Counter(run["result"] for repo in report["repos"] for run in repo["runs"])
 
-def when(v):
-    return v.astimezone(TZ).strftime("%d %b %Y %I:%M %p IST") if v else "Unknown"
+def repo_counts(repo):
+    return Counter(run["result"] for run in repo["runs"])
+
+def summary(report):
+    c = counts(report)
+    total = sum(c.values())
+    failures = sum(c[x] for x in ("failure", "timed_out", "startup_failure", "action_required"))
+    completed = c["success"] + failures
+    test_steps = Counter(result for repo in report["repos"] for run in repo["runs"] for _, _, result in run["tests"])
+    return {
+        "total": total,
+        "success": c["success"],
+        "failure": failures,
+        "cancelled": c["cancelled"],
+        "in_progress": c["in_progress"],
+        "queued": c["queued"],
+        "skipped": c["skipped"],
+        "other": total - c["success"] - failures - c["cancelled"] - c["in_progress"] - c["queued"] - c["skipped"],
+        "success_rate": round(100 * c["success"] / completed, 1) if completed else 0.0,
+        "test_steps": test_steps,
+    }
+
+def failure_groups(report):
+    groups = Counter()
+    for repo in report["repos"]:
+        for run in repo["runs"]:
+            if run["failure_category"]:
+                groups[(repo["name"], run["failure_category"])] += 1
+    return sorted(groups.items(), key=lambda item: (-item[1], item[0]))
+
+def cancellation_groups(report):
+    groups = Counter()
+    for repo in report["repos"]:
+        for run in repo["runs"]:
+            if run["result"] == "cancelled":
+                reason = run["cancellation_reason"] or "Cancellation reason unavailable"
+                if "before a job started" in reason:
+                    label = "Cancelled before job start"
+                elif "Interrupted during step" in reason:
+                    label = "Cancelled during a step"
+                else:
+                    label = "Cancelled after job start"
+                groups[label] += 1
+    return groups
+
+def when(value):
+    return value.astimezone(TZ).strftime("%d %b %Y %I:%M %p IST") if value else "Unknown"
+
+def duration(run):
+    if not run.get("started") or not run.get("updated"):
+        return "—"
+    seconds = max(0, int((run["updated"] - run["started"]).total_seconds()))
+    return f"{seconds // 60}m {seconds % 60}s"
 
 def build_docx(report, path):
-    d = Document(); sec = d.sections[0]
-    sec.top_margin = Inches(.55); sec.bottom_margin = Inches(.55)
-    d.styles["Normal"].font.name = "Aptos"; d.styles["Normal"].font.size = Pt(9)
-    h = d.add_heading("Daily GitHub Actions Report", 0); h.alignment = 1
-    d.add_paragraph(f"Window: {when(report['start'])} to {when(report['end'])}")
-    c = counts(report); total = sum(c.values())
-    d.add_heading("Executive summary", 1)
-    t = d.add_table(rows=1, cols=2); t.style = "Light Shading Accent 1"
-    t.rows[0].cells[0].text = "Status"; t.rows[0].cells[1].text = "Runs"
-    for label, n in [("Total", total), ("Success", c["success"]), ("Failure / timeout", c["failure"]+c["timed_out"]),
-                     ("Cancelled", c["cancelled"]), ("In progress", c["in_progress"]), ("Skipped", c["skipped"])]:
-        cells = t.add_row().cells; cells[0].text=label; cells[1].text=str(n)
+    d = Document()
+    sec = d.sections[0]
+    sec.top_margin = Inches(.55)
+    sec.bottom_margin = Inches(.55)
+    d.styles["Normal"].font.name = "Aptos"
+    d.styles["Normal"].font.size = Pt(9)
+
+    heading = d.add_heading("Daily GitHub Actions Report", 0)
+    heading.alignment = 1
+    d.add_paragraph(f"Generated: {when(report['generated_at'])}")
+    d.add_paragraph(f"Reporting window: {when(report['start'])} to {when(report['end'])}")
+    d.add_paragraph(f"Repositories monitored: {len(report['repos'])}")
+
+    s = summary(report)
+    d.add_heading("1. Executive summary", 1)
+    table = d.add_table(rows=1, cols=2)
+    table.style = "Light Shading Accent 1"
+    table.rows[0].cells[0].text = "Measure"
+    table.rows[0].cells[1].text = "Value"
+    values = [
+        ("Total workflow runs", s["total"]),
+        ("Successful", s["success"]),
+        ("Failed / timed out / startup failure", s["failure"]),
+        ("Cancelled (not counted as test failures)", s["cancelled"]),
+        ("In progress", s["in_progress"]),
+        ("Queued", s["queued"]),
+        ("Skipped", s["skipped"]),
+        ("Success rate of completed non-cancelled runs", f"{s['success_rate']}%"),
+    ]
+    for label, value in values:
+        cells = table.add_row().cells
+        cells[0].text = str(label)
+        cells[1].text = str(value)
+
+    d.add_heading("2. Repository health", 1)
+    table = d.add_table(rows=1, cols=6)
+    table.style = "Light Shading Accent 1"
+    for cell, label in zip(table.rows[0].cells, ("Repository", "Runs", "Passed", "Failed", "Cancelled", "Latest result")):
+        cell.text = label
     for repo in report["repos"]:
-        d.add_heading(repo["name"], 1)
-        if repo["error"]: d.add_paragraph("COLLECTION ERROR: "+repo["error"]); continue
-        if not repo["runs"]: d.add_paragraph("No workflow runs created in this reporting window."); continue
-        for run in sorted(repo["runs"], key=lambda x:x["created"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True):
-            d.add_heading(f"{run['name']} — {str(run['result']).upper()}", 2)
-            d.add_paragraph(f"Run #{run['id']} | {run['event']} | {run['branch']} | {run['sha']} | {when(run['created'])}")
+        c = repo_counts(repo)
+        latest = repo["runs"][0]["result"] if repo["runs"] else ("collection error" if repo["error"] else "no runs")
+        cells = table.add_row().cells
+        cells[0].text = repo["name"]
+        cells[1].text = str(sum(c.values()))
+        cells[2].text = str(c["success"])
+        cells[3].text = str(sum(c[x] for x in ("failure", "timed_out", "startup_failure", "action_required")))
+        cells[4].text = str(c["cancelled"])
+        cells[5].text = str(latest)
+
+    d.add_heading("3. Failure analysis", 1)
+    groups = failure_groups(report)
+    if not groups:
+        d.add_paragraph("No failed workflow runs were recorded in this reporting window.")
+    else:
+        table = d.add_table(rows=1, cols=3)
+        table.style = "Light Shading Accent 1"
+        for cell, label in zip(table.rows[0].cells, ("Repository", "Failure category", "Runs")):
+            cell.text = label
+        for (repo, category), count in groups:
+            cells = table.add_row().cells
+            cells[0].text, cells[1].text, cells[2].text = repo, category.replace("_", " "), str(count)
+
+    d.add_heading("4. Cancellation analysis", 1)
+    cancelled = cancellation_groups(report)
+    if not cancelled:
+        d.add_paragraph("No cancelled runs were recorded.")
+    else:
+        d.add_paragraph("Cancellation is reported separately from test failure. GitHub's run API does not disclose who cancelled a run or the exact reason.")
+        for reason, count in cancelled.items():
+            d.add_paragraph(f"{reason}: {count}", style="List Bullet")
+
+    d.add_heading("5. Test and quality-step signals", 1)
+    if s["test_steps"]:
+        for result, count in sorted(s["test_steps"].items()):
+            d.add_paragraph(f"{result}: {count} workflow steps", style="List Bullet")
+    else:
+        d.add_paragraph("No steps matching the test/quality naming rules were found.")
+
+    d.add_heading("6. Run details and diagnostics", 1)
+    for repo in report["repos"]:
+        d.add_heading(repo["name"], 2)
+        if repo["error"]:
+            d.add_paragraph("Collection error: " + repo["error"])
+            continue
+        if not repo["runs"]:
+            d.add_paragraph("No workflow runs created in this reporting window.")
+            continue
+        for run in repo["runs"]:
+            d.add_heading(f"{run['name']} — {str(run['result']).upper()}", 3)
+            d.add_paragraph(
+                f"Run #{run['id']} | {run['event']} | {run['branch']} | {run['sha']} | "
+                f"{when(run['created'])} | Duration: {duration(run)}"
+            )
             d.add_paragraph(run["url"])
-            if run["jobs"]:
-                jt=d.add_table(rows=1, cols=2); jt.style="Light List Accent 1"
-                jt.rows[0].cells[0].text="Job"; jt.rows[0].cells[1].text="Conclusion"
-                for j in run["jobs"]:
-                    cells=jt.add_row().cells; cells[0].text=clean(j.get("name"),120); cells[1].text=str(j.get("conclusion") or j.get("status"))
             if run["tests"]:
-                d.add_paragraph("Test / quality steps:")
-                for job, step, result in run["tests"]: d.add_paragraph(f"{job} — {step}: {result}", style="List Bullet")
+                for job, step, result in run["tests"]:
+                    d.add_paragraph(f"{job} — {step}: {result}", style="List Bullet")
+            if run["failure_category"]:
+                d.add_paragraph("Classified failure: " + run["failure_category"].replace("_", " "))
+            if run["cancellation_reason"]:
+                d.add_paragraph(run["cancellation_reason"])
             for job, result, lines in run["errors"]:
                 d.add_paragraph(f"{job} — {result}", style="List Bullet")
-                for line in lines[:15]: d.add_paragraph(line)
-    d.add_paragraph("Individual test-case totals are shown only when source workflows publish machine-readable test results. Otherwise, this report lists test-related workflow steps and available log excerpts.")
+                for line in lines[:12]:
+                    d.add_paragraph(line)
+
+    d.add_paragraph(
+        "Important: workflow-step totals are not individual test-case totals. Exact test-case "
+        "pass/fail counts require source repositories to publish JUnit, TRX, or Playwright result artifacts. "
+        "Cancellation actors/reasons are not exposed by the GitHub Actions run API."
+    )
     d.save(path)
 
 def build_pdf(report, path):
-    styles=getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="Tiny", parent=styles["BodyText"], fontSize=7, leading=9))
-    story=[Paragraph("Daily GitHub Actions Report", styles["Title"]),
-           Paragraph(f"Window: {html.escape(when(report['start']))} to {html.escape(when(report['end']))}", styles["BodyText"]),
-           Spacer(1,5*mm), Paragraph("Executive summary", styles["Heading1"])]
-    c=counts(report)
-    rows=[["Status","Runs"],["Total",str(sum(c.values()))],["Success",str(c["success"])],
-          ["Failure / timeout",str(c["failure"]+c["timed_out"])],["Cancelled",str(c["cancelled"])],
-          ["In progress",str(c["in_progress"])],["Skipped",str(c["skipped"])]]
-    tab=Table(rows,colWidths=[90*mm,30*mm]); tab.setStyle(TableStyle([
-        ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#243B53")),("TEXTCOLOR",(0,0),(-1,0),colors.white),
-        ("GRID",(0,0),(-1,-1),.4,colors.grey),("PADDING",(0,0),(-1,-1),5)]))
-    story += [tab,Spacer(1,5*mm)]
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="TinyReport", parent=styles["BodyText"], fontSize=7, leading=9))
+    styles.add(ParagraphStyle(name="SmallReport", parent=styles["BodyText"], fontSize=8, leading=10))
+    story = [
+        Paragraph("Daily GitHub Actions Report", styles["Title"]),
+        Paragraph(f"Generated: {html.escape(when(report['generated_at']))}", styles["BodyText"]),
+        Paragraph(f"Window: {html.escape(when(report['start']))} to {html.escape(when(report['end']))}", styles["BodyText"]),
+        Paragraph(f"Repositories monitored: {len(report['repos'])}", styles["BodyText"]),
+        Spacer(1, 4 * mm),
+        Paragraph("1. Executive summary", styles["Heading1"]),
+    ]
+    s = summary(report)
+    rows = [
+        ["Measure", "Value"],
+        ["Total workflow runs", str(s["total"])],
+        ["Successful", str(s["success"])],
+        ["Failed / timed out / startup failure", str(s["failure"])],
+        ["Cancelled (separate from failures)", str(s["cancelled"])],
+        ["In progress", str(s["in_progress"])],
+        ["Queued", str(s["queued"])],
+        ["Skipped", str(s["skipped"])],
+        ["Success rate of completed non-cancelled runs", f"{s['success_rate']}%"],
+    ]
+    table = Table(rows, colWidths=[115 * mm, 35 * mm], repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#243B53")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), .35, colors.grey),
+        ("PADDING", (0, 0), (-1, -1), 5),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+    ]))
+    story += [table, Spacer(1, 4 * mm), Paragraph("2. Repository health", styles["Heading1"])]
+
+    rows = [["Repository", "Runs", "Pass", "Fail", "Cancel", "Latest"]]
     for repo in report["repos"]:
-        story.append(Paragraph(html.escape(repo["name"]),styles["Heading1"]))
-        if repo["error"]: story.append(Paragraph("COLLECTION ERROR: "+html.escape(repo["error"]),styles["BodyText"])); continue
-        if not repo["runs"]: story.append(Paragraph("No workflow runs created in this reporting window.",styles["BodyText"])); continue
+        c = repo_counts(repo)
+        latest = repo["runs"][0]["result"] if repo["runs"] else ("collection error" if repo["error"] else "no runs")
+        rows.append([
+            repo["name"].replace("REFUGEE-SYSTEM/", ""),
+            str(sum(c.values())), str(c["success"]),
+            str(sum(c[x] for x in ("failure", "timed_out", "startup_failure", "action_required"))),
+            str(c["cancelled"]), str(latest),
+        ])
+    table = Table(rows, colWidths=[53 * mm, 15 * mm, 15 * mm, 15 * mm, 18 * mm, 34 * mm], repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E2EC")),
+        ("GRID", (0, 0), (-1, -1), .3, colors.grey),
+        ("FONTSIZE", (0, 0), (-1, -1), 7),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story += [table, Spacer(1, 4 * mm), Paragraph("3. Failure analysis", styles["Heading1"])]
+
+    groups = failure_groups(report)
+    if groups:
+        rows = [["Repository", "Category", "Runs"]]
+        rows += [[repo.replace("REFUGEE-SYSTEM/", ""), category.replace("_", " "), str(count)]
+                 for (repo, category), count in groups]
+        table = Table(rows, colWidths=[65 * mm, 60 * mm, 20 * mm], repeatRows=1)
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9E2EC")),
+            ("GRID", (0, 0), (-1, -1), .3, colors.grey),
+            ("FONTSIZE", (0, 0), (-1, -1), 7),
+        ]))
+        story.append(table)
+    else:
+        story.append(Paragraph("No failed workflow runs were recorded.", styles["BodyText"]))
+
+    story += [Spacer(1, 3 * mm), Paragraph("4. Cancellation analysis", styles["Heading1"])]
+    cancelled = cancellation_groups(report)
+    if cancelled:
+        for reason, count in cancelled.items():
+            story.append(Paragraph(f"{html.escape(reason)}: {count}", styles["SmallReport"]))
+        story.append(Paragraph(
+            "GitHub's run API does not disclose the cancellation actor or exact reason. "
+            "Cancelled runs are not counted as test failures.", styles["TinyReport"]
+        ))
+    else:
+        story.append(Paragraph("No cancelled runs were recorded.", styles["BodyText"]))
+
+    story += [Spacer(1, 3 * mm), Paragraph("5. Run details and diagnostics", styles["Heading1"])]
+    for repo in report["repos"]:
+        story.append(Paragraph(html.escape(repo["name"]), styles["Heading2"]))
+        if repo["error"]:
+            story.append(Paragraph("Collection error: " + html.escape(repo["error"]), styles["SmallReport"]))
+            continue
+        if not repo["runs"]:
+            story.append(Paragraph("No workflow runs created in this reporting window.", styles["SmallReport"]))
+            continue
         for run in repo["runs"]:
-            block=[Paragraph(html.escape(f"{run['name']} — {str(run['result']).upper()}"),styles["Heading2"]),
-                   Paragraph(html.escape(f"Run #{run['id']} | {run['event']} | {run['branch']} | {run['sha']} | {when(run['created'])}"),styles["Tiny"]),
-                   Paragraph(f'<link href="{html.escape(run["url"],quote=True)}" color="blue">Open workflow run</link>',styles["Tiny"])]
-            if run["jobs"]:
-                jr=[["Job","Conclusion"]]+[[clean(j.get("name"),90),str(j.get("conclusion") or j.get("status"))] for j in run["jobs"]]
-                jt=Table(jr,colWidths=[110*mm,40*mm],repeatRows=1)
-                jt.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#D9E2EC")),("GRID",(0,0),(-1,-1),.3,colors.grey),("FONTSIZE",(0,0),(-1,-1),7)]))
-                block += [jt,Spacer(1,2*mm)]
-            for job,step,result in run["tests"]:
-                block.append(Paragraph(html.escape(f"Test step: {job} — {step}: {result}"),styles["Tiny"]))
-            for job,result,lines in run["errors"]:
-                block.append(Paragraph(html.escape(f"Failure: {job} — {result}"),styles["Tiny"]))
-                for line in lines[:12]: block.append(Paragraph(html.escape(line),styles["Tiny"]))
-            story += [KeepTogether(block),Spacer(1,4*mm)]
-    story.append(Paragraph("Exact test-case totals require machine-readable test results published by source workflows; otherwise, test steps and log excerpts are reported.",styles["Tiny"]))
-    SimpleDocTemplate(str(path),pagesize=A4,rightMargin=14*mm,leftMargin=14*mm,topMargin=14*mm,bottomMargin=14*mm).build(story)
+            block = [
+                Paragraph(html.escape(f"{run['name']} — {str(run['result']).upper()}"), styles["Heading3"]),
+                Paragraph(html.escape(
+                    f"Run #{run['id']} | {run['event']} | {run['branch']} | {run['sha']} | "
+                    f"{when(run['created'])} | Duration: {duration(run)}"
+                ), styles["TinyReport"]),
+                Paragraph(
+                    f'<link href="{html.escape(run["url"], quote=True)}" color="blue">Open workflow run</link>',
+                    styles["TinyReport"],
+                ),
+            ]
+            if run["failure_category"]:
+                block.append(Paragraph(
+                    "Failure category: " + html.escape(run["failure_category"].replace("_", " ")),
+                    styles["SmallReport"],
+                ))
+            if run["cancellation_reason"]:
+                block.append(Paragraph(html.escape(run["cancellation_reason"]), styles["SmallReport"]))
+            for job, step, result in run["tests"]:
+                block.append(Paragraph(html.escape(f"Quality step: {job} — {step}: {result}"), styles["TinyReport"]))
+            for job, result, lines in run["errors"]:
+                block.append(Paragraph(html.escape(f"{job} — {result}"), styles["SmallReport"]))
+                for line in lines[:10]:
+                    block.append(Paragraph(html.escape(line), styles["TinyReport"]))
+            story += [KeepTogether(block), Spacer(1, 3 * mm)]
+
+    story.append(Paragraph(
+        "Workflow-step counts are not individual test-case counts. Exact test totals require JUnit, TRX, "
+        "or Playwright result artifacts. Cancellation actors/reasons are not exposed by GitHub's run API.",
+        styles["TinyReport"],
+    ))
+    SimpleDocTemplate(
+        str(path), pagesize=A4, rightMargin=12 * mm, leftMargin=12 * mm,
+        topMargin=12 * mm, bottomMargin=12 * mm,
+    ).build(story)
 
 def send(pdf, docx, report):
-    msg=EmailMessage(); msg["Subject"]=f"Daily GitHub Actions Report — {report['end'].strftime('%d %b %Y')} (IST)"
-    msg["From"]=MAIL_USER; msg["To"]=TO
-    c=counts(report)
-    msg.set_content(f"Attached: consolidated PDF and DOCX reports for {len(REPOS)} repositories.\n"
-                    f"Window: {when(report['start'])} – {when(report['end'])}\n"
-                    f"Runs: {sum(c.values())}; success: {c['success']}; failure: {c['failure']+c['timed_out']}; cancelled: {c['cancelled']}.")
-    for f, subtype in [(pdf,"pdf"),(docx,"vnd.openxmlformats-officedocument.wordprocessingml.document")]:
-        msg.add_attachment(Path(f).read_bytes(),maintype="application",subtype=subtype,filename=Path(f).name)
-    with smtplib.SMTP_SSL("smtp.gmail.com",465,timeout=30) as smtp:
-        smtp.login(MAIL_USER,MAIL_PASS); smtp.send_message(msg)
+    s = summary(report)
+    msg = EmailMessage()
+    msg["Subject"] = (
+        f"Daily GitHub Actions Report — {s['total']} runs, "
+        f"{s['failure']} failed, {s['cancelled']} cancelled — {report['end'].strftime('%d %b %Y')} IST"
+    )
+    msg["From"] = MAIL_USER
+    msg["To"] = TO
+    msg.set_content(
+        f"Consolidated CI report for {len(report['repos'])} repositories.\n"
+        f"Window: {when(report['start'])} – {when(report['end'])}\n"
+        f"Total runs: {s['total']} | Passed: {s['success']} | Failed/timeouts: {s['failure']} "
+        f"| Cancelled: {s['cancelled']} | Success rate (completed, excluding cancellations): {s['success_rate']}%.\n\n"
+        "Cancelled runs are shown separately from test failures. See the attached reports for "
+        "per-repository health, failure categories, cancellation diagnostics and run links."
+    )
+    for file_path, subtype in (
+        (pdf, "pdf"),
+        (docx, "vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ):
+        msg.add_attachment(
+            Path(file_path).read_bytes(), maintype="application", subtype=subtype,
+            filename=Path(file_path).name,
+        )
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+        smtp.login(MAIL_USER, MAIL_PASS)
+        smtp.send_message(msg)
+
+def json_safe(report):
+    def convert(value):
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, dict):
+            return {key: convert(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if isinstance(value, tuple):
+            return [convert(item) for item in value]
+        return value
+    return convert(report)
 
 def main():
-    report=collect(); stamp=report["end"].strftime("%Y%m%d-%H%M%S")
-    pdf=OUT/f"daily-ci-report-{stamp}.pdf"; docx=OUT/f"daily-ci-report-{stamp}.docx"
-    build_pdf(report,pdf); build_docx(report,docx); send(pdf,docx,report)
-    print(f"EMAIL_SENT recipient={TO} repos={len(REPOS)} runs={sum(len(x['runs']) for x in report['repos'])}")
-    for r in report["repos"]:
-        print(f"REPO {r['name']}: runs={len(r['runs'])}"+(f" ERROR={r['error']}" if r["error"] else ""))
-if __name__=="__main__": main()
+    report = collect()
+    stamp = report["end"].strftime("%Y%m%d-%H%M%S")
+    pdf = OUT / f"daily-ci-report-{stamp}.pdf"
+    docx = OUT / f"daily-ci-report-{stamp}.docx"
+    json_path = OUT / f"daily-ci-report-{stamp}.json"
+    build_pdf(report, pdf)
+    build_docx(report, docx)
+    json_path.write_text(json.dumps(json_safe(report), indent=2), encoding="utf-8")
+    send(pdf, docx, report)
+    s = summary(report)
+    print(
+        f"EMAIL_SENT recipient={TO} repos={len(report['repos'])} runs={s['total']} "
+        f"success={s['success']} failures={s['failure']} cancelled={s['cancelled']}"
+    )
+    for repo in report["repos"]:
+        c = repo_counts(repo)
+        print(
+            f"REPO {repo['name']}: runs={sum(c.values())} success={c['success']} "
+            f"failed={sum(c[x] for x in ('failure','timed_out','startup_failure','action_required'))} "
+            f"cancelled={c['cancelled']}"
+            + (f" ERROR={repo['error']}" if repo["error"] else "")
+        )
+
+if __name__ == "__main__":
+    main()
