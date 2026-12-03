@@ -12,9 +12,10 @@ sys.path.insert(0, "scripts")
 import daily_report
 
 
-def run(result, category=None, cancelled_reason=None, errors=None, jobs=None):
+def run(result, category=None, cancelled_reason=None, errors=None, jobs=None, branch_type="primary"):
     return {
         "result": result,
+        "branch_type": branch_type,
         "failure_category": category,
         "cancellation_reason": cancelled_reason,
         "errors": errors or [],
@@ -30,8 +31,8 @@ class DailyReportTests(unittest.TestCase):
             "repos": [
                 {"runs": [
                     run("success"),
-                    run("failure", "test_assertion_or_regression"),
-                    run("cancelled", cancelled_reason="Cancelled before a job started"),
+                    run("failure", "test_assertion_or_regression", branch_type="validation"),
+                    run("cancelled", cancelled_reason="Cancelled before a job started", branch_type="validation"),
                 ]}
             ]
         }
@@ -42,6 +43,8 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(result["failed"], 1)
         self.assertEqual(result["timed_out"], 0)
         self.assertEqual(result["cancelled"], 1)
+        self.assertEqual(result["primary_branch_runs"], 1)
+        self.assertEqual(result["validation_branch_runs"], 2)
         self.assertEqual(result["success_rate"], 50.0)
 
     def test_failure_classification_distinguishes_common_causes(self):
@@ -67,8 +70,8 @@ class DailyReportTests(unittest.TestCase):
             ]
         }
         result = daily_report.cancellation_groups(report)
-        self.assertEqual(result["Cancelled before job start"], 1)
-        self.assertEqual(result["Cancelled during a step"], 1)
+        self.assertEqual(result[("primary", "Cancelled before job start")], 1)
+        self.assertEqual(result[("primary", "Cancelled during a step")], 1)
 
     def test_per_repository_failure_groups_are_aggregated(self):
         report = {
@@ -81,8 +84,8 @@ class DailyReportTests(unittest.TestCase):
             ]
         }
         groups = dict(daily_report.failure_groups(report))
-        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "dependency_or_import")], 2)
-        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "service_startup_or_readiness")], 1)
+        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "primary", "dependency_or_import")], 2)
+        self.assertEqual(groups[("REFUGEE-SYSTEM/PBMS", "primary", "service_startup_or_readiness")], 1)
 
 
 if __name__ == "__main__":
