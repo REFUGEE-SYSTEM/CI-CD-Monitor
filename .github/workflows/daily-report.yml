@@ -4,6 +4,9 @@ on:
   push:
     paths:
       - ".github/workflows/daily-report.yml"
+      - "scripts/**"
+      - "tests/**"
+      - "README.md"
   schedule:
     # 11:00 AM Asia/Kolkata (UTC+05:30)
     - cron: "30 5 * * *"
@@ -33,7 +36,8 @@ jobs:
         REFUGEE-SYSTEM/Superset-Dashboard,
         REFUGEE-SYSTEM/Refugee-Registry,
         REFUGEE-SYSTEM/Refugee-SPAR,
-        REFUGEE-SYSTEM/Refugee-G2P-Bridge
+        REFUGEE-SYSTEM/Refugee-G2P-Bridge,
+        REFUGEE-SYSTEM/REFUGEE_PBMS
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,7 +57,12 @@ jobs:
           test -n "$GMAIL_APP_PASSWORD" || { echo "::error::GMAIL_APP_PASSWORD is unavailable to this repository"; exit 1; }
           test -n "$GMAIL_USERNAME" || { echo "::error::GMAIL_USERNAME is unavailable and no default sender was set"; exit 1; }
 
-      - name: Collect six repositories and generate PDF + DOCX
+      - name: Validate report code and tests
+        run: |
+          python -m compileall -q scripts tests
+          python -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Collect seven repositories and generate PDF + DOCX + JSON
         run: python scripts/daily_report.py
 
       - name: Upload reports as workflow artifacts
