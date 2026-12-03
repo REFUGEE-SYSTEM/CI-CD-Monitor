@@ -23,7 +23,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 )
 
 TOKEN = os.environ["GH_TOKEN"].strip()
@@ -310,6 +310,7 @@ def build_docx(report, path):
         ("In progress", s["in_progress"]),
         ("Queued", s["queued"]),
         ("Skipped", s["skipped"]),
+        ("Other / neutral / unclassified", s["other"]),
         ("Success rate of completed non-cancelled runs", f"{s['success_rate']}%"),
     ]
     for label, value in values:
@@ -419,6 +420,7 @@ def build_pdf(report, path):
         ["In progress", str(s["in_progress"])],
         ["Queued", str(s["queued"])],
         ["Skipped", str(s["skipped"])],
+        ["Other / neutral / unclassified", str(s["other"])],
         ["Success rate of completed non-cancelled runs", f"{s['success_rate']}%"],
     ]
     table = Table(rows, colWidths=[115 * mm, 35 * mm], repeatRows=1)
@@ -511,7 +513,7 @@ def build_pdf(report, path):
                 block.append(Paragraph(html.escape(f"{job} — {result}"), styles["SmallReport"]))
                 for line in lines[:10]:
                     block.append(Paragraph(html.escape(line), styles["TinyReport"]))
-            story += [KeepTogether(block), Spacer(1, 3 * mm)]
+            story += block + [Spacer(1, 3 * mm)]
 
     story.append(Paragraph(
         "Workflow-step counts are not individual test-case counts. Exact test totals require JUnit, TRX, "
