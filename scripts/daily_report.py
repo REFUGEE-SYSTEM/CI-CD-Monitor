@@ -778,19 +778,19 @@ def build_pdf(report, path):
 def email_body(report):
     s = summary(report)
     return (
-        "CURRENT HEALTH — latest observed run per repository in this reporting window\\n"
+        "CURRENT HEALTH — latest observed run per repository in this reporting window\n"
         f"Repositories: {s['repositories_total']} | Passed: {s['latest_repo_success']} | "
         f"Failed: {s['latest_repo_failure']} | Cancelled: {s['latest_repo_cancelled']} | "
         f"Active: {s['latest_repo_active']} | No run: {s['latest_repo_no_run']} | "
-        f"Collection errors: {s['latest_repo_collection_error']}\\n\\n"
-        f"HISTORICAL ACTIVITY — last {report['hours']} hours\\n"
+        f"Collection errors: {s['latest_repo_collection_error']}\n\n"
+        f"HISTORICAL ACTIVITY — last {report['hours']} hours\n"
         f"Workflow executions: {s['total']} | Success: {s['success']} | "
         f"Failed/timeouts: {s['failure']} | Cancelled: {s['cancelled']} | "
-        f"In progress: {s['in_progress']} | Queued: {s['queued']} | Skipped: {s['skipped']}\\n"
+        f"In progress: {s['in_progress']} | Queued: {s['queued']} | Skipped: {s['skipped']}\n"
         f"Failure disposition: {s['resolved_failures']} historical failures were followed by a later "
-        f"success on the same branch/workflow; {s['unresolved_failures']} remain unresolved.\\n"
+        f"success on the same branch/workflow; {s['unresolved_failures']} remain unresolved.\n"
         f"Unique repo/workflow/commit validations: {s['unique_commit_validations']} | "
-        f"Additional same-commit event executions: {s['duplicate_event_runs']}\\n\\n"
+        f"Additional same-commit event executions: {s['duplicate_event_runs']}\n\n"
         "Interpretation: historical failed runs remain in activity totals even when a later run passes. "
         "Use the latest-repository section to assess the most recent observed CI result. "
         "Cancelled runs are separate from failures. Workflow-step totals are not individual test-case totals. "
@@ -810,9 +810,9 @@ def send(pdf, docx, report):
     msg["From"] = MAIL_USER
     msg["To"] = TO
     msg.set_content(
-        f"Window: {when(report['start'])} – {when(report['end'])}\\n\\n"
+        f"Window: {when(report['start'])} – {when(report['end'])}\n\n"
         + email_body(report)
-        + "\\n\\nSee the attached PDF/DOCX for per-repository details, diagnostic excerpts and workflow links."
+        + "\n\nSee the attached PDF/DOCX for per-repository details, diagnostic excerpts and workflow links."
     )
     for file_path, subtype in (
         (pdf, "pdf"),
